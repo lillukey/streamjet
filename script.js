@@ -927,13 +927,14 @@ async function initializeBrowser() {
         backBtn: document.getElementById('back-btn'),
         fwdBtn: document.getElementById('fwd-btn'),
         reloadBtn: document.getElementById('reload-btn'),
+        homeBtn: document.getElementById('home-btn-nav'),
         addrBar: document.getElementById('address-bar'),
     };
 
     elements.backBtn.onclick = () => getActiveTab()?.frame.back();
     elements.fwdBtn.onclick = () => getActiveTab()?.frame.forward();
     elements.reloadBtn.onclick = () => getActiveTab()?.frame.reload();
-    document.getElementById('home-btn-nav').onclick = () => window.location.href = 'https://lillukey.github.io/staticsj-test/';
+    elements.homeBtn.onclick = () => window.location.assign(getBasePath());
     document.getElementById('devtools-btn').onclick = toggleDevTools;
     document.getElementById('wisp-settings-btn').onclick = openSettings;
     document.getElementById('fullscreen-btn').onclick = () => { void toggleFullscreen(); };
