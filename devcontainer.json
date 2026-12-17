@@ -12,5 +12,5 @@
       }
     }
   },
-  "postCreateCommand": "git clone -b warp-lab https://github.com/lillukey/fastwisp /workspaces/fastwisp || true && git clone https://github.com/lillukey/wispcloud /workspaces/wispcloud || true"
+  "postCreateCommand": "git clone -b warp-lab https://github.com/lillukey/fastwisp.git /workspaces/fastwisp || true && git clone https://github.com/lillukey/wispcloud.git /workspaces/wispcloud || true"
 }
