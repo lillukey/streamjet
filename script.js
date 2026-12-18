@@ -95,8 +95,9 @@ function forgetWispRoute(hostname) {
 
 // Apply the three independent server choices once. Preserve selections that
 // still exist; migrate only obsolete built-in endpoints to Anura.
-const WISP_FAILOVER_CONFIG_VERSION = "anura-render-cloudflare-separate-fallbacks-v8";
+const WISP_FAILOVER_CONFIG_VERSION = "anura-render-cloudflare-separate-fallbacks-v9";
 const previousBuiltInWisps = LEGACY_BUILT_IN_WISPS;
+const PREVIOUS_FASTWISP_ROOT_URL = "wss://fastwisp.onrender.com/";
 const isRetiredFastWispHost = value => {
     try {
         const hostname = new URL(value).hostname.toLowerCase();
@@ -107,7 +108,10 @@ const isRetiredFastWispHost = value => {
 };
 if (localStorage.getItem("wispFailoverConfig") !== WISP_FAILOVER_CONFIG_VERSION) {
     const savedWisp = localStorage.getItem("proxServer");
-    if (!savedWisp || previousBuiltInWisps.includes(savedWisp) || isRetiredFastWispHost(savedWisp)) {
+    if (savedWisp === PREVIOUS_FASTWISP_ROOT_URL) {
+        // The previous release used FastWisp's root path; migrate it to /wisp/.
+        localStorage.setItem("proxServer", FASTWISP_WISP);
+    } else if (!savedWisp || previousBuiltInWisps.includes(savedWisp) || isRetiredFastWispHost(savedWisp)) {
         localStorage.setItem("proxServer", DEFAULT_WISP);
     }
     localStorage.setItem("wispFailoverConfig", WISP_FAILOVER_CONFIG_VERSION);
