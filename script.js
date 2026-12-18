@@ -2,14 +2,12 @@
 // CONFIGURATION - Gets from config.js
 // =====================================================
 const ANURA_WISP = "wss://anura.pro/";
-const FASTWISP_WISP = "wss://fastwisp.onrender.com/";
+const FASTWISP_WISP = "wss://fastwisp.onrender.com/wisp/";
 const WISPCLOUD_WISP = "wss://wispcloud.lucas0li0825.workers.dev/";
 
 // Retained only to migrate old saved server selections; these are no longer
-// presented as separate choices in the server picker. The FastWisp /wisp/ URL
-// below is the retired path; the current FastWisp relay listens at the root URL.
+// presented as separate choices in the server picker.
 const LEGACY_BUILT_IN_WISPS = [
-  "wss://fastwisp.onrender.com/wisp/",
   "wss://wisp-js-zls4.onrender.com/wisp/",
   "wss://worker.lucas0li0825.workers.dev/wisp/",
   "wss://my-wisp-iy59.onrender.com/wisp/"
