@@ -1718,7 +1718,10 @@ document.addEventListener('DOMContentLoaded', async function () {
         await getSharedScramjet(controllingWorker);
         initialWispHandshakeSucceeded = true;
         const proxyWarning = document.getElementById("proxy-unavailable-warning");
-        if (proxyWarning) proxyWarning.hidden = true;
+        if (proxyWarning) {
+            proxyWarning.hidden = true;
+            proxyWarning.style.display = "none";
+        }
         console.info("[StatSJ startup] Scramjet 2.x transport ready.");
 
         swRegistration.update().catch(error =>
