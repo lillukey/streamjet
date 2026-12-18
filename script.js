@@ -1635,40 +1635,93 @@ async function checkHashParameters() {
 // =====================================================
 // SERVICE WORKER CONTROL
 // =====================================================
-function waitForServiceWorkerControl(timeoutMs = 12000) {
+function describeServiceWorkerRegistration(registration) {
+    const describe = worker => worker ? {
+        scriptURL: worker.scriptURL,
+        state: worker.state
+    } : null;
+
+    return {
+        expectedScript: new URL(getBasePath() + SERVICE_WORKER_SCRIPT, location.href).href,
+        controller: describe(navigator.serviceWorker.controller),
+        installing: describe(registration?.installing),
+        waiting: describe(registration?.waiting),
+        active: describe(registration?.active),
+        scope: registration?.scope || null
+    };
+}
+
+function waitForServiceWorkerControl(registration, timeoutMs = 25000) {
     const expectedScript = new URL(getBasePath() + SERVICE_WORKER_SCRIPT, location.href).href;
     const isExpectedWorker = worker => worker?.scriptURL === expectedScript;
-    if (isExpectedWorker(navigator.serviceWorker.controller)) {
-        return Promise.resolve(navigator.serviceWorker.controller);
+    const currentController = navigator.serviceWorker.controller;
+    if (isExpectedWorker(currentController)) {
+        return Promise.resolve(currentController);
     }
 
     return new Promise((resolve, reject) => {
         let settled = false;
+        const watchedWorkers = new WeakSet();
+
         const finish = (controller, error) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
             navigator.serviceWorker.removeEventListener("controllerchange", onChange);
+            registration.removeEventListener("updatefound", onUpdateFound);
             if (controller) resolve(controller);
             else reject(error);
         };
-        const onChange = () => {
-            const controller = navigator.serviceWorker.controller;
-            if (isExpectedWorker(controller)) finish(controller);
+
+        const inspectWorker = worker => {
+            if (!worker || watchedWorkers.has(worker)) return;
+            watchedWorkers.add(worker);
+            worker.addEventListener("statechange", onWorkerStateChange);
         };
+
+        const onWorkerStateChange = event => {
+            const worker = event.target;
+            if (worker?.state === "redundant" && !isExpectedWorker(navigator.serviceWorker.controller)) {
+                finish(null, new Error(
+                    "The new Scramjet service worker failed during installation. " +
+                    "Check the service-worker script and its imported controller script. " +
+                    JSON.stringify(describeServiceWorkerRegistration(registration))
+                ));
+                return;
+            }
+            onChange();
+        };
+
+        const onUpdateFound = () => {
+            inspectWorker(registration.installing);
+            onChange();
+        };
+
+        const onChange = () => {
+            inspectWorker(registration.installing);
+            const controller = navigator.serviceWorker.controller;
+            if (isExpectedWorker(controller)) {
+                finish(controller);
+            }
+        };
+
         const timer = setTimeout(() => {
             finish(null, new Error(
-                "The new Scramjet 2.x service worker did not take control. " +
-                "Close other StatSJ tabs and reload, then check the service-worker registration."
+                "The Scramjet service worker did not take control before the startup deadline. " +
+                JSON.stringify(describeServiceWorkerRegistration(registration))
             ));
         }, timeoutMs);
 
+        registration.addEventListener("updatefound", onUpdateFound);
         navigator.serviceWorker.addEventListener("controllerchange", onChange);
-        // Recheck after listener registration to avoid missing a fast activation.
+
+        // register() may return while an older active worker still exists and
+        // the replacement is installing. Observe that installer directly;
+        // navigator.serviceWorker.ready can resolve to the older active worker.
+        inspectWorker(registration.installing);
         onChange();
     });
 }
-
 // =====================================================
 // MAIN INITIALIZATION
 // =====================================================
@@ -1698,15 +1751,9 @@ document.addEventListener('DOMContentLoaded', async function () {
             { scope: getBasePath(), updateViaCache: "none" }
         );
 
-        await Promise.race([
-            navigator.serviceWorker.ready,
-            new Promise((_, reject) => setTimeout(
-                () => reject(new Error("Service worker activation timed out after 12 seconds.")),
-                12000
-            ))
-        ]);
-
-        const controllingWorker = await waitForServiceWorkerControl(12000);
+        // Wait for this registration's installing worker, not merely the
+        // origin-wide ready promise (which may resolve to an older active worker).
+        const controllingWorker = await waitForServiceWorkerControl(swRegistration, 25000);
         console.info("[StatSJ startup] Service worker controls this page:", {
             scriptURL: controllingWorker.scriptURL,
             state: controllingWorker.state,
