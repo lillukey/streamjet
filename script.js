@@ -32,7 +32,7 @@ const LIBCURL_MODULE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcur
 const SCRAMJET_CORE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.js";
 const SCRAMJET_WASM_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.wasm";
 const SCRAMJET_INJECT_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist/controller.inject.js";
-const SERVICE_WORKER_SCRIPT = "sw.js?v=20261208-retry01";
+const SERVICE_WORKER_SCRIPT = "sw.js?v=20261218-startup-retry01";
 
 // Destination routing decisions survive transport recreation and page reloads.
 // Cache is hostname-based because the same host generally has the same relay reachability.
@@ -733,9 +733,21 @@ async function createWispTransport(wispUrl) {
 // Initialize the selected Libcurl client before browser frames issue navigation
 // fetches. Do not send a separate HTTPS warmup request: real navigation requests
 // use the service worker's existing transient-error retry handling.
+function withInitializationTimeout(promise, timeoutMs, stage) {
+    let timer;
+    return Promise.race([
+        Promise.resolve(promise),
+        new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                reject(new Error(stage + " timed out after " + timeoutMs + "ms."));
+            }, timeoutMs);
+        })
+    ]).finally(() => clearTimeout(timer));
+}
+
 async function initializeWispTransport(transport) {
     if (typeof transport.init === "function") {
-        await transport.init();
+        await withInitializationTimeout(transport.init(), 10000, "Wisp transport initialization");
     }
 }
 
@@ -748,7 +760,7 @@ async function setupTransport(wispUrl) {
 }
 
 async function getSharedScramjet(serviceWorker) {
-    if (sharedScramjet) return sharedScramjet;
+    if (sharedScramjetReady && sharedScramjet) return sharedScramjet;
 
     const Controller = window.$scramjetController?.Controller;
     const defaultConfigDev = window.$scramjet?.defaultConfigDev;
@@ -760,9 +772,9 @@ async function getSharedScramjet(serviceWorker) {
     }
 
     let wispUrl = getSavedWispUrl();
-    let transport;
+    let initialTransport;
     try {
-        transport = await createWispTransport(wispUrl);
+        initialTransport = await createWispTransport(wispUrl);
     } catch (error) {
         if (wispUrl === DEFAULT_WISP) throw error;
 
@@ -772,30 +784,69 @@ async function getSharedScramjet(serviceWorker) {
         localStorage.setItem("proxServer", DEFAULT_WISP);
         localStorage.removeItem("wispManualSelection");
         wispUrl = DEFAULT_WISP;
-        transport = await createWispTransport(wispUrl);
+        initialTransport = await createWispTransport(wispUrl);
     }
-    sharedScramjet = new Controller({
-        serviceworker: serviceWorker,
-        transport,
-        config: {
-            prefix: getBasePath() + "scramjet/",
-            scramjetPath: SCRAMJET_CORE_URL,
-            injectPath: SCRAMJET_INJECT_URL,
-            wasmPath: SCRAMJET_WASM_URL
-        },
-        scramjetConfig: defaultConfigDev
-    });
-    sharedScramjet.setTransport(transport);
-    await sharedScramjet.wait();
-    await initializeWispTransport(transport);
-    sharedScramjetReady = true;
-    console.info("[StatSJ startup] Scramjet 2.x Controller and Wisp transport ready:", {
-        controllerVersion: window.$scramjetController.VERSION,
-        coreVersion: window.$scramjet.versionInfo?.version,
-        prefix: sharedScramjet.prefix,
-        wispUrl
-    });
-    return sharedScramjet;
+
+    let lastError = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        let transport = initialTransport;
+        try {
+            // Re-create the transport after a failed attempt rather than
+            // reusing a partially initialized Libcurl session.
+            if (attempt > 1) {
+                transport = await createWispTransport(wispUrl);
+            }
+
+            const candidate = new Controller({
+                serviceworker: serviceWorker,
+                transport,
+                config: {
+                    prefix: getBasePath() + "scramjet/",
+                    scramjetPath: SCRAMJET_CORE_URL,
+                    injectPath: SCRAMJET_INJECT_URL,
+                    wasmPath: SCRAMJET_WASM_URL
+                },
+                scramjetConfig: defaultConfigDev
+            });
+
+            await withInitializationTimeout(
+                candidate.wait(),
+                12000,
+                "Scramjet controller initialization"
+            );
+            await initializeWispTransport(transport);
+
+            sharedScramjet = candidate;
+            sharedScramjetReady = true;
+            console.info("[StatSJ startup] Scramjet 2.x Controller and Wisp transport ready:", {
+                controllerVersion: window.$scramjetController.VERSION,
+                coreVersion: window.$scramjet.versionInfo?.version,
+                prefix: sharedScramjet.prefix,
+                wispUrl,
+                attempt
+            });
+            return sharedScramjet;
+        } catch (error) {
+            lastError = error;
+            sharedScramjet = null;
+            sharedScramjetReady = false;
+            console.warn(
+                "[StatSJ startup] Initialization attempt " + attempt + "/3 failed:",
+                error
+            );
+
+            if (attempt < 3) {
+                showWispConnectionNotice(
+                    "connecting",
+                    wispUrl,
+                    "Startup attempt " + (attempt + 1) + "/3. Recovering the proxy connection…"
+                );
+                await new Promise(resolve => setTimeout(resolve, attempt * 350));
+            }
+        }
+    }
+
+    throw lastError || new Error("Scramjet and Wisp initialization failed after three attempts.");
 }
 
 // =====================================================
@@ -1666,6 +1717,8 @@ document.addEventListener('DOMContentLoaded', async function () {
         // the first frame is allowed to navigate.
         await getSharedScramjet(controllingWorker);
         initialWispHandshakeSucceeded = true;
+        const proxyWarning = document.getElementById("proxy-unavailable-warning");
+        if (proxyWarning) proxyWarning.hidden = true;
         console.info("[StatSJ startup] Scramjet 2.x transport ready.");
 
         swRegistration.update().catch(error =>
