@@ -15,14 +15,10 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
     await self.clients.claim();
-    if (ENABLE_ADBLOCK) {
-      await loadCachedAdBlockList();
-      // Start the remote refresh without holding activation open. The first
-      // proxied fetch also attaches this task to its lifetime as a fallback.
-      void refreshAdBlockListIfNeeded().catch(error => {
-        console.warn("[StatSJ adblock] Background list refresh failed:", error);
-      });
-    }
+    // Do not block activation on CacheStorage reads or parsing the remote
+    // ad-block list. The first proxied fetch hydrates the cache and waits for
+    // it before routing, so ad-block coverage is preserved without delaying
+    // the Scramjet controller handshake.
   })());
 });
 
