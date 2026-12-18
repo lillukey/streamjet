@@ -1265,6 +1265,25 @@ function updateAddressBar() {
     }
 }
 
+function applyDefaultGoogleLanguage(input) {
+    try {
+        const destination = new URL(input);
+        const hostname = destination.hostname.toLowerCase();
+        const isGoogleDomain =
+            hostname === "google.com" || hostname.endsWith(".google.com");
+
+        // Respect an explicitly supplied language; otherwise keep Google
+        // interfaces in English by default.
+        if (isGoogleDomain && !destination.searchParams.has("hl")) {
+            destination.searchParams.set("hl", "en");
+        }
+
+        return destination.href;
+    } catch {
+        return input;
+    }
+}
+
 function handleSubmit(url) {
     const tab = getActiveTab();
     if (!initialWispHandshakeSucceeded || !tab) {
@@ -1289,6 +1308,8 @@ function handleSubmit(url) {
             ? `https://${input}`
             : `${localStorage.getItem("searchEngine") || "https://www.google.com/search?q="}${encodeURIComponent(input)}`;
     }
+
+    input = applyDefaultGoogleLanguage(input);
 
     // The local New Tab document is only a launch page. From this point onward,
     // this frame is navigating to a remote destination through Scramjet.
