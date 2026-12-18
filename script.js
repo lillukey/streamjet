@@ -6,7 +6,8 @@ const FASTWISP_WISP = "wss://fastwisp.onrender.com/";
 const WISPCLOUD_WISP = "wss://wispcloud.lucas0li0825.workers.dev/";
 
 // Retained only to migrate old saved server selections; these are no longer
-// presented as separate choices in the server picker.
+// presented as separate choices in the server picker. The FastWisp /wisp/ URL
+// below is the retired path; the current FastWisp relay listens at the root URL.
 const LEGACY_BUILT_IN_WISPS = [
   "wss://fastwisp.onrender.com/wisp/",
   "wss://wisp-js-zls4.onrender.com/wisp/",
@@ -349,7 +350,7 @@ async function findBestWispServer(servers, currentUrl) {
 // Anura is preferred; if it is unavailable, select Render Wisp. Never auto-failback.
 let anuraBackupCheckPromise = null;
 
-async function switchFromAnuraToWarpLab(reason) {
+async function switchFromAnuraToRenderWisp(reason) {
     if (localStorage.getItem('wispAutoswitch') === 'false') return false;
     if (getSavedWispUrl() !== ANURA_WISP) return false;
     if (anuraBackupCheckPromise) return anuraBackupCheckPromise;
@@ -407,7 +408,7 @@ async function initializeWithBestServer() {
     }
 
     console.warn("[StatSJ startup] Anura did not respond; checking Render Wisp in the background.");
-    void switchFromAnuraToWarpLab("Anura failed its startup WebSocket health check")
+    void switchFromAnuraToRenderWisp("Anura failed its startup WebSocket health check")
         .catch(error => console.warn("[StatSJ auto-switch] Backup check failed:", error));
 }
 
@@ -436,7 +437,7 @@ function startAnuraHealthMonitor() {
         consecutiveFailures++;
         console.warn("[StatSJ auto-switch] Anura health check failed:", consecutiveFailures, "/ 2");
         if (consecutiveFailures >= 2) {
-            await switchFromAnuraToWarpLab("Anura failed two consecutive health checks");
+            await switchFromAnuraToRenderWisp("Anura failed two consecutive health checks");
         }
     };
 
