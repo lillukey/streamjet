@@ -2,7 +2,7 @@
 // CONFIGURATION - Gets from config.js
 // =====================================================
 const ANURA_WISP = "wss://anura.pro/";
-const FASTWARP_LAB_WISP = "wss://fastwisp-warp-lab.onrender.com/";
+const FASTWISP_WISP = "wss://fastwisp.onrender.com/";
 const WISPCLOUD_WISP = "wss://wispcloud.lucas0li0825.workers.dev/";
 
 // Retained only to migrate old saved server selections; these are no longer
@@ -21,7 +21,7 @@ const WISP_SERVERS = [
   },
   {
     name: "Render Wisp",
-    url: FASTWARP_LAB_WISP
+    url: FASTWISP_WISP
   },
   {
     name: "Cloudflare Wisp",
@@ -96,11 +96,19 @@ function forgetWispRoute(hostname) {
 
 // Apply the three independent server choices once. Preserve selections that
 // still exist; migrate only obsolete built-in endpoints to Anura.
-const WISP_FAILOVER_CONFIG_VERSION = "anura-render-cloudflare-separate-fallbacks-v7";
+const WISP_FAILOVER_CONFIG_VERSION = "anura-render-cloudflare-separate-fallbacks-v8";
 const previousBuiltInWisps = LEGACY_BUILT_IN_WISPS;
+const isRetiredFastWispHost = value => {
+    try {
+        const hostname = new URL(value).hostname.toLowerCase();
+        return hostname.startsWith("fastwisp-") && hostname.endsWith(".onrender.com");
+    } catch {
+        return false;
+    }
+};
 if (localStorage.getItem("wispFailoverConfig") !== WISP_FAILOVER_CONFIG_VERSION) {
     const savedWisp = localStorage.getItem("proxServer");
-    if (!savedWisp || previousBuiltInWisps.includes(savedWisp)) {
+    if (!savedWisp || previousBuiltInWisps.includes(savedWisp) || isRetiredFastWispHost(savedWisp)) {
         localStorage.setItem("proxServer", DEFAULT_WISP);
     }
     localStorage.setItem("wispFailoverConfig", WISP_FAILOVER_CONFIG_VERSION);
@@ -298,8 +306,8 @@ function pingWispServer(url, timeout = 2000) {
 let renderWakeupInProgress = false;
 function startRenderWakeup() {
     const selectedUrl = getSavedWispUrl();
-    const renderUrl = selectedUrl === ANURA_WISP || selectedUrl === FASTWARP_LAB_WISP
-        ? FASTWARP_LAB_WISP
+    const renderUrl = selectedUrl === ANURA_WISP || selectedUrl === FASTWISP_WISP
+        ? FASTWISP_WISP
         : null;
     if (!renderUrl) return;
 
@@ -351,14 +359,14 @@ async function switchFromAnuraToWarpLab(reason) {
         if (!sharedScramjetReady) {
             showWispConnectionNotice(
                 "connecting",
-                FASTWARP_LAB_WISP,
+                FASTWISP_WISP,
                 "Anura did not respond. Checking the separate Render Wisp backup…"
             );
         }
 
         // Render may need time to wake from sleep; do this in the background
         // so the browser interface is never held back by the backup probe.
-        const backup = await pingWispServer(FASTWARP_LAB_WISP, 65000);
+        const backup = await pingWispServer(FASTWISP_WISP, 65000);
         if (!backup.success) {
             console.warn("[StatSJ auto-switch] Anura is unavailable and Render Wisp did not pass its WebSocket check.", reason);
             return false;
@@ -368,7 +376,7 @@ async function switchFromAnuraToWarpLab(reason) {
             return false;
         }
 
-        localStorage.setItem("proxServer", FASTWARP_LAB_WISP);
+        localStorage.setItem("proxServer", FASTWISP_WISP);
         localStorage.removeItem("wispManualSelection");
         console.warn("[StatSJ auto-switch] Anura unavailable; switching to standalone Render Wisp. No automatic failback.", reason);
         notify('warning', 'Switched to Render Wisp', 'Anura is unavailable. Using the separate Render Wisp server.');
@@ -389,7 +397,7 @@ async function initializeWithBestServer() {
     if (localStorage.getItem('wispAutoswitch') === 'false') return;
     const currentUrl = getSavedWispUrl();
 
-    if (currentUrl === FASTWARP_LAB_WISP) return;
+    if (currentUrl === FASTWISP_WISP) return;
     if (currentUrl !== ANURA_WISP) return;
 
     const primary = await pingWispServer(ANURA_WISP, 4000);
@@ -724,8 +732,8 @@ async function createWispTransport(wispUrl) {
     // Anura has its own one-way health-check fallback to Render Wisp.
     // When Render Wisp is selected directly (or Anura has switched to it),
     // use Cloudflare Wisp as its independent automatic backup.
-    if (normalizedUrl === FASTWARP_LAB_WISP) {
-        return new WispFailoverTransport(primary, FASTWARP_LAB_WISP, cloudUrl);
+    if (normalizedUrl === FASTWISP_WISP) {
+        return new WispFailoverTransport(primary, FASTWISP_WISP, cloudUrl);
     }
     return primary;
 }
