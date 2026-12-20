@@ -782,15 +782,6 @@ async function getSharedScramjet(serviceWorker) {
         throw new Error("Scramjet core did not expose defaultConfigDev. Check scramjet.js.");
     }
 
-    // Scramjet 2.1.0's built-in srcset parser splits on commas inside URLs.
-    // Patch the shared rule before the Controller starts rewriting responses.
-    const srcsetRewriter = window.StreamJetSrcsetRewriter;
-    if (srcsetRewriter?.install(window.$scramjet)) {
-        console.info("[StatSJ images] Installed comma-safe Scramjet srcset rewriting.");
-    } else {
-        console.warn("[StatSJ images] Could not install the Scramjet srcset compatibility patch.");
-    }
-
     let wispUrl = getSavedWispUrl();
     let initialTransport;
     try {
@@ -1145,6 +1136,14 @@ async function loadNewTabDocument(tab, frame) {
 
 function createTab(makeActive = true) {
     const frame = sharedScramjet.createFrame();
+
+    // Correct static HTML srcset values after Scramjet has parsed them, using
+    // its retained original attribute and this frame's URL codec.
+    if (window.StreamJetSrcsetRewriter?.installFrame(frame, window.$scramjet)) {
+        console.info("[StatSJ images] Installed comma-safe HTML srcset repair for frame", nextTabId);
+    } else {
+        console.warn("[StatSJ images] Could not install the HTML srcset repair hook for frame", nextTabId);
+    }
     // The frame's Scramjet HTML injector adds our console bridge to proxied pages.
     // It reports only serializable console/error data via postMessage.
     // Keep the existing tab UI code compatible with the new Frame.element API.
