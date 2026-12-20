@@ -45,7 +45,13 @@ function makeCore() {
             },
             srcset: ["img", "source"],
             imagesrcset: ["link"]
-        }]
+        }],
+        Tap: {
+            tap(hook, callback) {
+                if (!Array.isArray(hook.callbacks)) hook.callbacks = [];
+                hook.callbacks.push(callback);
+            }
+        }
     };
 }
 
@@ -124,6 +130,8 @@ function makeRealm(core) {
 function makeClient(global) {
     const client = {
         global,
+        context,
+        hooks: { rewriter: { html: { post: {} } } },
         init: {},
         Trap(path, handler) {
             const parts = path.split(".prototype.");
@@ -364,9 +372,28 @@ test("img.srcset, source.srcset, and link.imageSrcset assignments use the patche
 
     assert.equal(image.srcset, image320 + " 320w, " + image640 + " 640w");
     assert.equal(link.imageSrcset, image320 + " 320w");
+
+    // InnerHTML and related APIs use ScramjetClient's own HTML post hook,
+    // separate from the Controller Frame response-rewriter hook.
+    const inlineImage = {
+        name: "img",
+        attribs: {
+            srcset: "broken-inline-srcset",
+            "scramjet-attr-srcset": image640 + " 640w"
+        },
+        childNodes: []
+    };
+    client.hooks.rewriter.html.post.callbacks[0]({
+        handler: { root: { childNodes: [inlineImage] } },
+        meta
+    });
+    assert.equal(
+        decodeProxyTarget(parseSrcset(inlineImage.attribs.srcset)[0].url),
+        image640
+    );
 });
 
-test("hookSubcontext recursively installs property setters in same-origin child clients", () => {
+test("hookSubcontext recursively installs property setters and inline HTML hooks in same-origin child clients", () => {
     const core = makeCore();
     const rootRealm = makeRealm(core);
     const rootClient = makeClient(rootRealm);
@@ -380,6 +407,23 @@ test("hookSubcontext recursively installs property setters in same-origin child 
 
     assert.equal(childImage.getAttribute("srcset"), image320 + " 320w");
     assert.equal(decodeProxyTarget(parseSrcset(childImage.attribs.srcset)[0].url), image320);
+
+    const childInlineImage = {
+        name: "img",
+        attribs: {
+            srcset: "broken-child-inline-srcset",
+            "scramjet-attr-srcset": image320 + " 320w"
+        },
+        childNodes: []
+    };
+    childClient.hooks.rewriter.html.post.callbacks[0]({
+        handler: { root: { childNodes: [childInlineImage] } },
+        meta
+    });
+    assert.equal(
+        decodeProxyTarget(parseSrcset(childInlineImage.attribs.srcset)[0].url),
+        image320
+    );
 
     const grandchildRealm = makeRealm(core);
     const grandchildClient = childClient.init.hookSubcontext(grandchildRealm);
