@@ -179,7 +179,29 @@
         if (patchedClients.has(client)) return true;
 
         const clientCore = client.global?.$scramjet || fallbackCore;
-        if (!install(clientCore)) return false;
+        if (
+            !install(clientCore) ||
+            !clientCore?.Tap ||
+            typeof clientCore.Tap.tap !== "function"
+        ) {
+            return false;
+        }
+
+        // Scramjet uses this separate client-side hook when rewriting markup
+        // inserted by innerHTML, outerHTML, and insertAdjacentHTML. It must be
+        // repaired too; the Controller Frame hook only sees fetched responses.
+        const clientHtmlPostHook = client.hooks?.rewriter?.html?.post;
+        if (!clientHtmlPostHook || !client.context) return false;
+        clientCore.Tap.tap(clientHtmlPostHook, ({ handler, meta }) => {
+            if (handler?.root) {
+                rewriteMirroredSrcsets(
+                    handler.root,
+                    client.context,
+                    meta,
+                    clientCore.rewriteUrl
+                );
+            }
+        });
 
         const reflectedProperties = [
             ["HTMLImageElement.prototype.srcset", "srcset"],
