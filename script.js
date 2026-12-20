@@ -774,6 +774,11 @@ async function getSharedScramjet(serviceWorker) {
     if (sharedScramjetReady && sharedScramjet) return sharedScramjet;
 
     const Controller = window.$scramjetController?.Controller;
+    try {
+        installScramjetDevtoolsInjection();
+    } catch (error) {
+        console.warn("[StatSJ DevTools] Could not install Scramjet console injection:", error);
+    }
     const defaultConfigDev = window.$scramjet?.defaultConfigDev;
     if (typeof Controller !== "function") {
         throw new Error("Scramjet Controller API did not load. Check controller.api.js.");
@@ -1003,6 +1008,10 @@ async function initializeBrowser() {
     document.getElementById('fullscreen-exit-btn').onclick = () => { void exitFullscreen(); };
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     document.addEventListener('keydown', handleFullscreenEscape);
+    if (!devtoolsBridgeListenerInstalled) {
+        window.addEventListener("message", handleDevtoolsBridgeMessage);
+        devtoolsBridgeListenerInstalled = true;
+    }
 
     elements.addrBar.onkeydown = (e) => {
         if (e.key !== "Enter") return;
@@ -1136,6 +1145,8 @@ async function loadNewTabDocument(tab, frame) {
 
 function createTab(makeActive = true) {
     const frame = sharedScramjet.createFrame();
+    // The frame's Scramjet HTML injector adds our console bridge to proxied pages.
+    // It reports only serializable console/error data via postMessage.
     // Keep the existing tab UI code compatible with the new Frame.element API.
     frame.frame = frame.element;
     const tab = {
@@ -1149,7 +1160,8 @@ function createTab(makeActive = true) {
         loadError: false,
         favicon: null,
         loadStartTime: null,
-        navigationTimeout: null
+        navigationTimeout: null,
+        devtoolsReady: false
     };
 
     frame.frame.addEventListener('load', () => {
@@ -1625,7 +1637,89 @@ function setWisp(url) {
 let erudaLoaderPromise = null;
 let erudaInitialized = false;
 let erudaVisible = false;
-const devtoolsPatchedDocuments = new WeakSet();
+let devtoolsBridgeListenerInstalled = false;
+let scramjetDevtoolsInjectionInstalled = false;
+
+/**
+ * Patch the Scramjet Frame context getter so every proxied HTML document
+ * receives our local console bridge alongside Scramjet's own injected scripts.
+ * The bridge runs inside the proxied document and uses postMessage; the parent
+ * never reads the cross-origin iframe's document or JavaScript objects.
+ */
+function installScramjetDevtoolsInjection() {
+    if (scramjetDevtoolsInjectionInstalled) return true;
+
+    const FrameCtor = window.$scramjetController?.Frame;
+    if (typeof FrameCtor !== "function") {
+        throw new Error("Scramjet Controller Frame API is unavailable.");
+    }
+
+    const descriptor = Object.getOwnPropertyDescriptor(FrameCtor.prototype, "context");
+    if (!descriptor?.get || !descriptor.configurable) {
+        throw new Error("Scramjet Frame context getter cannot be extended.");
+    }
+
+    const originalGetter = descriptor.get;
+    const patchedGetter = function () {
+        const context = originalGetter.call(this);
+        const originalGetInjectScripts = context?.interface?.getInjectScripts;
+        if (typeof originalGetInjectScripts !== "function") return context;
+
+        const frameInstance = this;
+        context.interface.getInjectScripts = function (meta, handler, htmlcontext, makeScript) {
+            const scripts = originalGetInjectScripts(meta, handler, htmlcontext, makeScript);
+            if (!htmlcontext?.loadScripts || typeof makeScript !== "function" || !Array.isArray(scripts)) {
+                return scripts;
+            }
+
+            const bridgeUrl = new URL("devtools-bridge.js", window.location.href);
+            bridgeUrl.searchParams.set("frame", String(frameInstance.id));
+            return [...scripts, makeScript(bridgeUrl.href)];
+        };
+        return context;
+    };
+
+    Object.defineProperty(FrameCtor.prototype, "context", {
+        ...descriptor,
+        get: patchedGetter
+    });
+
+    scramjetDevtoolsInjectionInstalled = true;
+    return true;
+}
+
+function handleDevtoolsBridgeMessage(event) {
+    const data = event.data;
+    if (!data || data.__streamjetDevtools !== "console") return;
+
+    // A token alone is not sufficient: verify that the sender is the exact
+    // iframe belonging to the matching StreamJet tab.
+    const tab = tabs.find(candidate =>
+        candidate.frame?.id === data.frame &&
+        candidate.frame?.frame?.contentWindow === event.source
+    );
+    if (!tab) return;
+
+    if (data.kind === "ready") {
+        tab.devtoolsReady = true;
+        console.info("[StatSJ DevTools] Console bridge attached:", tab.title || tab.url);
+        return;
+    }
+
+    const allowedLevels = ["log", "info", "warn", "error", "debug"];
+    const level = allowedLevels.includes(data.level) ? data.level : "log";
+    const args = Array.isArray(data.args) ? data.args : [];
+    const label = tab.title || (() => {
+        try { return new URL(tab.url).hostname; } catch { return "page"; }
+    })();
+
+    try {
+        const output = typeof console[level] === "function" ? console[level] : console.log;
+        output.call(console, "[StreamJet " + label + "]", ...args);
+    } catch (error) {
+        console.warn("[StatSJ DevTools] Could not display proxied page message:", error);
+    }
+}
 
 function loadErudaInBrowserShell() {
     if (window.eruda) return Promise.resolve(window.eruda);
@@ -1650,86 +1744,6 @@ function loadErudaInBrowserShell() {
     return erudaLoaderPromise;
 }
 
-function bridgeActiveFrameConsole(tab) {
-    const frameWindow = tab?.frame?.frame?.contentWindow;
-    if (!frameWindow) throw new Error("The active tab does not have a browser frame.");
-
-    let frameDocument;
-    try {
-        frameDocument = frameWindow.document;
-        // Accessing documentElement also verifies that the frame is same-origin
-        // and has an initialized document we can instrument.
-        if (!frameDocument?.documentElement) {
-            throw new Error("The active page has not created its document yet.");
-        }
-    } catch (error) {
-        throw new Error("StreamJet could not access the active page's console: " +
-            String(error?.message || error));
-    }
-
-    if (devtoolsPatchedDocuments.has(frameDocument)) return true;
-    devtoolsPatchedDocuments.add(frameDocument);
-
-    let pageLabel = "active page";
-    try { pageLabel = new URL(tab.url).hostname || pageLabel; } catch {}
-
-    const forwardToShell = (level, ...args) => {
-        try {
-            const output = typeof window.console[level] === "function"
-                ? window.console[level]
-                : window.console.log;
-            output.call(window.console, "[StreamJet " + pageLabel + "]", ...args);
-        } catch {}
-    };
-
-    // Preserve the page's own console while mirroring its output into Eruda
-    // running in StreamJet's shell, outside the proxied page's CSP/network path.
-    const pageConsole = frameWindow.console;
-    for (const level of ["log", "info", "warn", "error", "debug"]) {
-        try {
-            const original = typeof pageConsole[level] === "function"
-                ? pageConsole[level].bind(pageConsole)
-                : null;
-            pageConsole[level] = (...args) => {
-                try { original?.(...args); } catch {}
-                forwardToShell(level, ...args);
-            };
-        } catch (error) {
-            forwardToShell("warn", "Could not bridge page console method:", level, error);
-        }
-    }
-
-    frameWindow.addEventListener("error", event => {
-        forwardToShell("error", "Uncaught page error:", {
-            message: event.message,
-            filename: event.filename,
-            line: event.lineno,
-            column: event.colno,
-            error: event.error
-        });
-    });
-
-    frameWindow.addEventListener("unhandledrejection", event => {
-        forwardToShell("error", "Unhandled page promise rejection:", event.reason);
-    });
-
-    // Capture failed script, stylesheet, image, and other resource elements.
-    frameDocument.addEventListener("error", event => {
-        const target = event.target;
-        if (!target || target === frameWindow) return;
-        const resourceUrl = target.src || target.href;
-        if (resourceUrl) {
-            forwardToShell("warn", "Page resource failed to load:", {
-                tagName: target.tagName,
-                url: resourceUrl
-            });
-        }
-    }, true);
-
-    forwardToShell("info", "Console bridge attached to " + pageLabel + ".");
-    return true;
-}
-
 async function toggleDevTools() {
     const tab = getActiveTab();
     if (!tab || tab.isNewTab) {
@@ -1738,15 +1752,11 @@ async function toggleDevTools() {
     }
 
     try {
-        // Eruda lives in the browser shell, so loading the console does not
-        // depend on the proxied website or that site's Content Security Policy.
         const eruda = await loadErudaInBrowserShell();
         if (!erudaInitialized) {
             eruda.init();
             erudaInitialized = true;
         }
-
-        bridgeActiveFrameConsole(tab);
 
         if (erudaVisible) {
             eruda.hide();
@@ -1754,9 +1764,15 @@ async function toggleDevTools() {
         } else {
             eruda.show();
             erudaVisible = true;
+            if (tab.devtoolsReady) {
+                console.info("[StatSJ DevTools] Console is connected to " + (tab.title || tab.url) + ".");
+            } else {
+                console.info("[StatSJ DevTools] Opened console. Reload this page once to attach the page console bridge.");
+                notify("info", "Console opened", "Reload this page once to start capturing its console messages.");
+            }
         }
     } catch (error) {
-        console.error("[StatSJ DevTools] Could not open the page console:", error);
+        console.error("[StatSJ DevTools] Could not open the console:", error);
         notify("error", "Console unavailable",
             error?.message || "The developer console could not be opened.");
     }
