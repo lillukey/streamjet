@@ -343,6 +343,18 @@ test("frame HTML post-hook rebuilds img, source, and link candidates from origin
     ]);
     assert.equal(img.attribs["scramjet-attr-srcset"], image320 + " 320w, " + image640 + " 640w");
     assert.equal(img.attribs["data-src"], image640);
+
+    // The Controller Frame init hook installs the live property and
+    // client-side HTML hooks before the proxied page begins running scripts.
+    const pageRealm = makeRealm(core);
+    const pageClient = makeClient(pageRealm);
+    taps.get(initPostHook)({ client: pageClient, window: pageRealm });
+    const dynamicImage = new pageRealm.HTMLImageElement();
+    dynamicImage.srcset = image640 + " 640w";
+    assert.equal(
+        decodeProxyTarget(parseSrcset(dynamicImage.attribs.srcset)[0].url),
+        image640
+    );
 });
 
 test("img.srcset, source.srcset, and link.imageSrcset assignments use the patched rule", () => {
