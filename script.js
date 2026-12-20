@@ -774,11 +774,6 @@ async function getSharedScramjet(serviceWorker) {
     if (sharedScramjetReady && sharedScramjet) return sharedScramjet;
 
     const Controller = window.$scramjetController?.Controller;
-    try {
-        installScramjetDevtoolsInjection();
-    } catch (error) {
-        console.warn("[StatSJ DevTools] Could not install Scramjet console injection:", error);
-    }
     const defaultConfigDev = window.$scramjet?.defaultConfigDev;
     if (typeof Controller !== "function") {
         throw new Error("Scramjet Controller API did not load. Check controller.api.js.");
@@ -1008,10 +1003,6 @@ async function initializeBrowser() {
     document.getElementById('fullscreen-exit-btn').onclick = () => { void exitFullscreen(); };
     document.addEventListener('fullscreenchange', handleFullscreenChange);
     document.addEventListener('keydown', handleFullscreenEscape);
-    if (!devtoolsBridgeListenerInstalled) {
-        window.addEventListener("message", handleDevtoolsBridgeMessage);
-        devtoolsBridgeListenerInstalled = true;
-    }
 
     elements.addrBar.onkeydown = (e) => {
         if (e.key !== "Enter") return;
@@ -1160,8 +1151,7 @@ function createTab(makeActive = true) {
         loadError: false,
         favicon: null,
         loadStartTime: null,
-        navigationTimeout: null,
-        devtoolsReady: false
+        navigationTimeout: null
     };
 
     frame.frame.addEventListener('load', () => {
@@ -1637,89 +1627,6 @@ function setWisp(url) {
 let erudaLoaderPromise = null;
 let erudaInitialized = false;
 let erudaVisible = false;
-let devtoolsBridgeListenerInstalled = false;
-let scramjetDevtoolsInjectionInstalled = false;
-
-/**
- * Patch the Scramjet Frame context getter so every proxied HTML document
- * receives our local console bridge alongside Scramjet's own injected scripts.
- * The bridge runs inside the proxied document and uses postMessage; the parent
- * never reads the cross-origin iframe's document or JavaScript objects.
- */
-function installScramjetDevtoolsInjection() {
-    if (scramjetDevtoolsInjectionInstalled) return true;
-
-    const FrameCtor = window.$scramjetController?.Frame;
-    if (typeof FrameCtor !== "function") {
-        throw new Error("Scramjet Controller Frame API is unavailable.");
-    }
-
-    const descriptor = Object.getOwnPropertyDescriptor(FrameCtor.prototype, "context");
-    if (!descriptor?.get || !descriptor.configurable) {
-        throw new Error("Scramjet Frame context getter cannot be extended.");
-    }
-
-    const originalGetter = descriptor.get;
-    const patchedGetter = function () {
-        const context = originalGetter.call(this);
-        const originalGetInjectScripts = context?.interface?.getInjectScripts;
-        if (typeof originalGetInjectScripts !== "function") return context;
-
-        const frameInstance = this;
-        context.interface.getInjectScripts = function (meta, handler, htmlcontext, makeScript) {
-            const scripts = originalGetInjectScripts(meta, handler, htmlcontext, makeScript);
-            if (!htmlcontext?.loadScripts || typeof makeScript !== "function" || !Array.isArray(scripts)) {
-                return scripts;
-            }
-
-            const bridgeUrl = new URL("devtools-bridge.js", window.location.href);
-            bridgeUrl.searchParams.set("frame", String(frameInstance.id));
-            return [...scripts, makeScript(bridgeUrl.href)];
-        };
-        return context;
-    };
-
-    Object.defineProperty(FrameCtor.prototype, "context", {
-        ...descriptor,
-        get: patchedGetter
-    });
-
-    scramjetDevtoolsInjectionInstalled = true;
-    return true;
-}
-
-function handleDevtoolsBridgeMessage(event) {
-    const data = event.data;
-    if (!data || data.__streamjetDevtools !== "console") return;
-
-    // A token alone is not sufficient: verify that the sender is the exact
-    // iframe belonging to the matching StreamJet tab.
-    const tab = tabs.find(candidate =>
-        candidate.frame?.id === data.frame &&
-        candidate.frame?.frame?.contentWindow === event.source
-    );
-    if (!tab) return;
-
-    if (data.kind === "ready") {
-        tab.devtoolsReady = true;
-        console.info("[StatSJ DevTools] Console bridge attached:", tab.title || tab.url);
-        return;
-    }
-
-    const allowedLevels = ["log", "info", "warn", "error", "debug"];
-    const level = allowedLevels.includes(data.level) ? data.level : "log";
-    const args = Array.isArray(data.args) ? data.args : [];
-    const label = tab.title || (() => {
-        try { return new URL(tab.url).hostname; } catch { return "page"; }
-    })();
-
-    try {
-        const output = typeof console[level] === "function" ? console[level] : console.log;
-        output.call(console, "[StreamJet " + label + "]", ...args);
-    } catch (error) {
-        console.warn("[StatSJ DevTools] Could not display proxied page message:", error);
-    }
-}
 
 function loadErudaInBrowserShell() {
     if (window.eruda) return Promise.resolve(window.eruda);
@@ -1745,9 +1652,8 @@ function loadErudaInBrowserShell() {
 }
 
 async function toggleDevTools() {
-    const tab = getActiveTab();
-    if (!tab || tab.isNewTab) {
-        notify("info", "Console", "Open a website first, then open its console.");
+    if (!getActiveTab() || getActiveTab().isNewTab) {
+        notify("info", "Console", "Open a website first, then open the console.");
         return;
     }
 
@@ -1764,12 +1670,7 @@ async function toggleDevTools() {
         } else {
             eruda.show();
             erudaVisible = true;
-            if (tab.devtoolsReady) {
-                console.info("[StatSJ DevTools] Console is connected to " + (tab.title || tab.url) + ".");
-            } else {
-                console.info("[StatSJ DevTools] Opened console. Reload this page once to attach the page console bridge.");
-                notify("info", "Console opened", "Reload this page once to start capturing its console messages.");
-            }
+            console.info("[StatSJ DevTools] StreamJet shell console opened. Page-side console forwarding is temporarily disabled while proxy loading is being stabilized.");
         }
     } catch (error) {
         console.error("[StatSJ DevTools] Could not open the console:", error);
