@@ -9,6 +9,7 @@
     }
 })(typeof globalThis === "object" ? globalThis : this, function () {
     const patchedFrames = new WeakSet();
+    const patchedClients = new WeakSet();
 
     const isSpace = (character) =>
         character === " " ||
@@ -19,9 +20,7 @@
 
     /**
      * Parse srcset candidates without treating commas inside a URL as
-     * candidate separators. Cloudflare Image Resizing puts comma-separated
-     * options in the URL path, and some providers nest an https:// source URL
-     * after the transformation options.
+     * candidate separators. Commas are valid in paths and query values.
      */
     function parseSrcset(srcset) {
         srcset = String(srcset ?? "");
@@ -39,7 +38,8 @@
             if (index >= length) break;
 
             const start = index;
-            // Commas are part of a URL token unless they occur at its end.
+            // The URL token runs to whitespace. Commas within the token are
+            // retained; only trailing commas delimit descriptor-less entries.
             while (index < length && !isSpace(srcset[index])) index++;
 
             let url = srcset.slice(start, index);
@@ -89,8 +89,8 @@
     }
 
     /**
-     * Patch Scramjet's shared srcset rule. This covers its live DOM attribute
-     * hooks, including srcset assignments made by lazy-loading scripts.
+     * Replace Scramjet 2.1.0's shared srcset rule. Its rule also covers
+     * imagesrcset on link, so one parser handles all three attributes.
      */
     function install(core) {
         if (
@@ -105,7 +105,9 @@
             (candidate) =>
                 Array.isArray(candidate.srcset) &&
                 candidate.srcset.includes("img") &&
-                candidate.srcset.includes("source")
+                candidate.srcset.includes("source") &&
+                Array.isArray(candidate.imagesrcset) &&
+                candidate.imagesrcset.includes("link")
         );
         if (!rule || typeof rule.fn !== "function") return false;
         if (rule.fn.__streamJetCommaSafeSrcset === true) return true;
@@ -162,18 +164,84 @@
     }
 
     /**
-     * Scramjet's fetch-side HTML hook runs after its original HTML rewrite.
-     * The original srcset remains in its scramjet-attr mirror, so this fixes
-     * the rewritten value without guessing at data already lost by the parser.
+     * Install reflected-property setters in every Scramjet client realm.
+     * Scramjet 2.1.0 does not wrap img.srcset or source.srcset, and its
+     * lowercase imagesrcset wrapper misses the camel-cased imageSrcset IDL.
+     */
+    function installClient(client, fallbackCore) {
+        if (
+            !client ||
+            typeof client !== "object" ||
+            typeof client.Trap !== "function"
+        ) {
+            return false;
+        }
+        if (patchedClients.has(client)) return true;
+
+        const clientCore = client.global?.$scramjet || fallbackCore;
+        if (!install(clientCore)) return false;
+
+        const reflectedProperties = [
+            ["HTMLImageElement.prototype.srcset", "srcset"],
+            ["HTMLSourceElement.prototype.srcset", "srcset"],
+            ["HTMLLinkElement.prototype.imageSrcset", "imagesrcset"]
+        ];
+
+        for (const [property, attribute] of reflectedProperties) {
+            client.Trap(property, {
+                get(ctx) {
+                    const value = ctx.this.getAttribute(attribute);
+                    return value == null ? "" : value;
+                },
+                set(ctx, value) {
+                    // Element.setAttribute is Scramjet's canonical live
+                    // attribute path: it applies htmlRules and stores the
+                    // original value in the hidden scramjet-attr mirror.
+                    ctx.this.setAttribute(attribute, String(value));
+                }
+            });
+        }
+
+        // Same-origin and about:blank children are created through this
+        // callback, not through a Controller Frame. Propagate the same DOM
+        // setter patch recursively into each child ScramjetClient.
+        const init = client.init;
+        const originalHookSubcontext = init?.hookSubcontext;
+        if (
+            init &&
+            typeof originalHookSubcontext === "function" &&
+            originalHookSubcontext.__streamJetSrcsetWrapped !== true
+        ) {
+            const wrappedHookSubcontext = function (...args) {
+                const childClient = originalHookSubcontext.apply(this, args);
+                installClient(childClient, clientCore);
+                return childClient;
+            };
+            Object.defineProperty(wrappedHookSubcontext, "__streamJetSrcsetWrapped", {
+                value: true
+            });
+            init.hookSubcontext = wrappedHookSubcontext;
+        }
+
+        patchedClients.add(client);
+        return true;
+    }
+
+    /**
+     * Install response rewriting plus per-client initialization for this
+     * Controller Frame. Its fetch hook covers child-frame navigations; its
+     * init hook patches the top-level Scramjet client before page scripts run.
      */
     function installFrame(frame, core) {
         const fetchHandler = frame?.fetchHandler;
-        const hook = fetchHandler?.hooks?.rewriter?.html?.post;
+        const htmlPostHook = fetchHandler?.hooks?.rewriter?.html?.post;
         const context = fetchHandler?.context;
+        const initPostHook = frame?.hooks?.init?.post;
 
         if (
             !frame ||
-            !hook ||
+            !htmlPostHook ||
+            !initPostHook ||
             !context ||
             !core?.Tap ||
             typeof core.Tap.tap !== "function" ||
@@ -182,8 +250,9 @@
             return false;
         }
         if (patchedFrames.has(frame)) return true;
+        if (!install(core)) return false;
 
-        core.Tap.tap(hook, ({ handler, meta }) => {
+        core.Tap.tap(htmlPostHook, ({ handler, meta }) => {
             if (handler?.root) {
                 rewriteMirroredSrcsets(
                     handler.root,
@@ -193,9 +262,23 @@
                 );
             }
         });
+
+        core.Tap.tap(initPostHook, ({ client, window: frameWindow }) => {
+            const frameCore = frameWindow?.$scramjet || core;
+            if (!installClient(client, frameCore)) {
+                console.warn("[StatSJ images] Could not install client srcset setters.");
+            }
+        });
+
         patchedFrames.add(frame);
         return true;
     }
 
-    return { parseSrcset, rewriteSrcset, install, installFrame };
+    return {
+        parseSrcset,
+        rewriteSrcset,
+        install,
+        installClient,
+        installFrame
+    };
 });
