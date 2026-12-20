@@ -1622,17 +1622,144 @@ function setWisp(url) {
 // =====================================================
 // DEVTOOLS + HASH
 // =====================================================
-function toggleDevTools() {
-    const win = getActiveTab()?.frame.frame.contentWindow;
-    if (!win) return;
-    if (win.eruda) {
-        win.eruda.show();
+let erudaLoaderPromise = null;
+let erudaInitialized = false;
+let erudaVisible = false;
+const devtoolsPatchedDocuments = new WeakSet();
+
+function loadErudaInBrowserShell() {
+    if (window.eruda) return Promise.resolve(window.eruda);
+    if (erudaLoaderPromise) return erudaLoaderPromise;
+
+    erudaLoaderPromise = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "https://cdn.jsdelivr.net/npm/eruda@3.4.3/eruda.js";
+        script.async = true;
+        script.dataset.streamjetDevtools = "true";
+        script.onload = () => {
+            if (window.eruda) resolve(window.eruda);
+            else reject(new Error("Eruda loaded, but its browser API was not found."));
+        };
+        script.onerror = () => reject(new Error("Could not load Eruda from jsDelivr."));
+        (document.head || document.documentElement).appendChild(script);
+    }).catch(error => {
+        erudaLoaderPromise = null;
+        throw error;
+    });
+
+    return erudaLoaderPromise;
+}
+
+function bridgeActiveFrameConsole(tab) {
+    const frameWindow = tab?.frame?.frame?.contentWindow;
+    if (!frameWindow) throw new Error("The active tab does not have a browser frame.");
+
+    let frameDocument;
+    try {
+        frameDocument = frameWindow.document;
+        // Accessing documentElement also verifies that the frame is same-origin
+        // and has an initialized document we can instrument.
+        if (!frameDocument?.documentElement) {
+            throw new Error("The active page has not created its document yet.");
+        }
+    } catch (error) {
+        throw new Error("StreamJet could not access the active page's console: " +
+            String(error?.message || error));
+    }
+
+    if (devtoolsPatchedDocuments.has(frameDocument)) return true;
+    devtoolsPatchedDocuments.add(frameDocument);
+
+    let pageLabel = "active page";
+    try { pageLabel = new URL(tab.url).hostname || pageLabel; } catch {}
+
+    const forwardToShell = (level, ...args) => {
+        try {
+            const output = typeof window.console[level] === "function"
+                ? window.console[level]
+                : window.console.log;
+            output.call(window.console, "[StreamJet " + pageLabel + "]", ...args);
+        } catch {}
+    };
+
+    // Preserve the page's own console while mirroring its output into Eruda
+    // running in StreamJet's shell, outside the proxied page's CSP/network path.
+    const pageConsole = frameWindow.console;
+    for (const level of ["log", "info", "warn", "error", "debug"]) {
+        try {
+            const original = typeof pageConsole[level] === "function"
+                ? pageConsole[level].bind(pageConsole)
+                : null;
+            pageConsole[level] = (...args) => {
+                try { original?.(...args); } catch {}
+                forwardToShell(level, ...args);
+            };
+        } catch (error) {
+            forwardToShell("warn", "Could not bridge page console method:", level, error);
+        }
+    }
+
+    frameWindow.addEventListener("error", event => {
+        forwardToShell("error", "Uncaught page error:", {
+            message: event.message,
+            filename: event.filename,
+            line: event.lineno,
+            column: event.colno,
+            error: event.error
+        });
+    });
+
+    frameWindow.addEventListener("unhandledrejection", event => {
+        forwardToShell("error", "Unhandled page promise rejection:", event.reason);
+    });
+
+    // Capture failed script, stylesheet, image, and other resource elements.
+    frameDocument.addEventListener("error", event => {
+        const target = event.target;
+        if (!target || target === frameWindow) return;
+        const resourceUrl = target.src || target.href;
+        if (resourceUrl) {
+            forwardToShell("warn", "Page resource failed to load:", {
+                tagName: target.tagName,
+                url: resourceUrl
+            });
+        }
+    }, true);
+
+    forwardToShell("info", "Console bridge attached to " + pageLabel + ".");
+    return true;
+}
+
+async function toggleDevTools() {
+    const tab = getActiveTab();
+    if (!tab || tab.isNewTab) {
+        notify("info", "Console", "Open a website first, then open its console.");
         return;
     }
-    const script = win.document.createElement('script');
-    script.src = "https://cdn.jsdelivr.net/npm/eruda";
-    script.onload = () => { win.eruda.init(); win.eruda.show(); };
-    win.document.body.appendChild(script);
+
+    try {
+        // Eruda lives in the browser shell, so loading the console does not
+        // depend on the proxied website or that site's Content Security Policy.
+        const eruda = await loadErudaInBrowserShell();
+        if (!erudaInitialized) {
+            eruda.init();
+            erudaInitialized = true;
+        }
+
+        bridgeActiveFrameConsole(tab);
+
+        if (erudaVisible) {
+            eruda.hide();
+            erudaVisible = false;
+        } else {
+            eruda.show();
+            erudaVisible = true;
+        }
+    } catch (error) {
+        console.error("[StatSJ DevTools] Could not open the page console:", error);
+        notify("error", "Console unavailable",
+            error?.message || "The developer console could not be opened.");
+    }
 }
 
 async function checkHashParameters() {
