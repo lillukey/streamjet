@@ -1,0 +1,40 @@
+name: StreamJet image URL rewriting tests
+
+on:
+  push:
+    branches:
+      - main
+      - "fix/**"
+    paths:
+      - "srcset-rewriter.js"
+      - "script.js"
+      - "tests/srcset-rewriter.test.cjs"
+      - ".github/workflows/srcset-rewriter.yml"
+  pull_request:
+    paths:
+      - "srcset-rewriter.js"
+      - "script.js"
+      - "tests/srcset-rewriter.test.cjs"
+      - ".github/workflows/srcset-rewriter.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check JavaScript syntax
+        run: |
+          node --check srcset-rewriter.js
+          node --check script.js
+          node --check tests/srcset-rewriter.test.cjs
+      - name: Run srcset regression tests
+        run: node --test tests/srcset-rewriter.test.cjs
