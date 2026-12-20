@@ -8,6 +8,8 @@
         root.StreamJetSrcsetRewriter = api;
     }
 })(typeof globalThis === "object" ? globalThis : this, function () {
+    const patchedFrames = new WeakSet();
+
     const isSpace = (character) =>
         character === " " ||
         character === "\t" ||
@@ -28,7 +30,6 @@
         let index = 0;
 
         while (index < length) {
-            // Skip separators between candidates.
             while (
                 index < length &&
                 (isSpace(srcset[index]) || srcset[index] === ",")
@@ -38,8 +39,7 @@
             if (index >= length) break;
 
             const start = index;
-            // Per the srcset parsing algorithm, commas are part of the URL
-            // token unless they occur at its end.
+            // Commas are part of a URL token unless they occur at its end.
             while (index < length && !isSpace(srcset[index])) index++;
 
             let url = srcset.slice(start, index);
@@ -89,10 +89,8 @@
     }
 
     /**
-     * Replace Scramjet 2.1.0's comma-greedy srcset rule in-place. The same
-     * htmlRules array is used by the HTML response rewriter and the page-side
-     * DOM attribute hooks, so this fixes both parsed markup and later
-     * srcset/srcSet assignments without changing src or data-src semantics.
+     * Patch Scramjet's shared srcset rule. This covers its live DOM attribute
+     * hooks, including srcset assignments made by lazy-loading scripts.
      */
     function install(core) {
         if (
@@ -124,5 +122,80 @@
         return true;
     }
 
-    return { parseSrcset, rewriteSrcset, install };
+    function rewriteMirroredSrcsets(node, context, meta, rewriteUrl) {
+        if (!node || typeof node !== "object") return;
+
+        const attributes = node.attribs;
+        if (attributes && typeof attributes === "object") {
+            const name = String(node.name || "").toLowerCase();
+            if (name === "img" || name === "source") {
+                const original = attributes["scramjet-attr-srcset"];
+                if (typeof original === "string") {
+                    attributes.srcset = rewriteSrcset(
+                        original,
+                        context,
+                        meta,
+                        rewriteUrl
+                    );
+                }
+            } else if (name === "link") {
+                const original = attributes["scramjet-attr-imagesrcset"];
+                if (typeof original === "string") {
+                    attributes.imagesrcset = rewriteSrcset(
+                        original,
+                        context,
+                        meta,
+                        rewriteUrl
+                    );
+                }
+            }
+        }
+
+        const children = Array.isArray(node.childNodes)
+            ? node.childNodes
+            : node.children;
+        if (Array.isArray(children)) {
+            for (const child of children) {
+                rewriteMirroredSrcsets(child, context, meta, rewriteUrl);
+            }
+        }
+    }
+
+    /**
+     * Scramjet's fetch-side HTML hook runs after its original HTML rewrite.
+     * The original srcset remains in its scramjet-attr mirror, so this fixes
+     * the rewritten value without guessing at data already lost by the parser.
+     */
+    function installFrame(frame, core) {
+        const fetchHandler = frame?.fetchHandler;
+        const hook = fetchHandler?.hooks?.rewriter?.html?.post;
+        const context = fetchHandler?.context;
+
+        if (
+            !frame ||
+            !hook ||
+            !context ||
+            !core?.Tap ||
+            typeof core.Tap.tap !== "function" ||
+            typeof core.rewriteUrl !== "function"
+        ) {
+            return false;
+        }
+        if (patchedFrames.has(frame)) return true;
+
+        core.Tap.tap(hook, ({ handler, meta }) => {
+            if (handler?.root) {
+                rewriteMirroredSrcsets(
+                    handler.root,
+                    context,
+                    meta,
+                    core.rewriteUrl
+                );
+            }
+        });
+        patchedFrames.add(frame);
+        return true;
+    }
+
+    return { parseSrcset, rewriteSrcset, install, installFrame };
 });
