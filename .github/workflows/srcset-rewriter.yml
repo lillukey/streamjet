@@ -8,6 +8,7 @@ on:
     paths:
       - "srcset-rewriter.js"
       - "script.js"
+      - "index.html"
       - "tests/srcset-rewriter.test.cjs"
       - ".github/workflows/srcset-rewriter.yml"
   pull_request:
