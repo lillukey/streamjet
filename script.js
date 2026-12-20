@@ -1163,17 +1163,6 @@ function createTab(makeActive = true) {
     };
 
     frame.frame.addEventListener('load', () => {
-        // Each proxied document loads its own Scramjet core instance. Patch
-        // that realm too so lazy-loaded srcset assignments use the same parser.
-        try {
-            const frameCore = frame.frame.contentWindow?.$scramjet;
-            if (frameCore && window.StreamJetSrcsetRewriter?.install(frameCore)) {
-                console.debug("[StatSJ images] Installed comma-safe srcset rewriting in frame", tab.id);
-            }
-        } catch (error) {
-            console.debug("[StatSJ images] Frame srcset patch was unavailable:", error);
-        }
-
         // Local start pages stay outside Scramjet's rewritten remote-URL space.
         if (tab.localStartPage && frame.frame.src.startsWith("data:text/html;base64,")) {
             tab.isNewTab = true;
