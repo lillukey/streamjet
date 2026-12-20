@@ -782,6 +782,15 @@ async function getSharedScramjet(serviceWorker) {
         throw new Error("Scramjet core did not expose defaultConfigDev. Check scramjet.js.");
     }
 
+    // Scramjet 2.1.0's built-in srcset parser splits on commas inside URLs.
+    // Patch the shared rule before the Controller starts rewriting responses.
+    const srcsetRewriter = window.StreamJetSrcsetRewriter;
+    if (srcsetRewriter?.install(window.$scramjet)) {
+        console.info("[StatSJ images] Installed comma-safe Scramjet srcset rewriting.");
+    } else {
+        console.warn("[StatSJ images] Could not install the Scramjet srcset compatibility patch.");
+    }
+
     let wispUrl = getSavedWispUrl();
     let initialTransport;
     try {
@@ -1155,6 +1164,17 @@ function createTab(makeActive = true) {
     };
 
     frame.frame.addEventListener('load', () => {
+        // Each proxied document loads its own Scramjet core instance. Patch
+        // that realm too so lazy-loaded srcset assignments use the same parser.
+        try {
+            const frameCore = frame.frame.contentWindow?.$scramjet;
+            if (frameCore && window.StreamJetSrcsetRewriter?.install(frameCore)) {
+                console.debug("[StatSJ images] Installed comma-safe srcset rewriting in frame", tab.id);
+            }
+        } catch (error) {
+            console.debug("[StatSJ images] Frame srcset patch was unavailable:", error);
+        }
+
         // Local start pages stay outside Scramjet's rewritten remote-URL space.
         if (tab.localStartPage && frame.frame.src.startsWith("data:text/html;base64,")) {
             tab.isNewTab = true;
