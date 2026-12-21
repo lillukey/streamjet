@@ -8,6 +8,8 @@ on:
     paths:
       - "srcset-rewriter.js"
       - "script.js"
+      - "sw.js"
+      - "wisp-session-manager.js"
       - "index.html"
       - "tests/srcset-rewriter.test.cjs"
       - ".github/workflows/srcset-rewriter.yml"
@@ -15,7 +17,10 @@ on:
     paths:
       - "srcset-rewriter.js"
       - "script.js"
+      - "sw.js"
+      - "wisp-session-manager.js"
       - "tests/srcset-rewriter.test.cjs"
+      - "tests/wisp-session-manager.test.cjs"
       - ".github/workflows/srcset-rewriter.yml"
   workflow_dispatch:
 
@@ -36,6 +41,9 @@ jobs:
         run: |
           node --check srcset-rewriter.js
           node --check script.js
+          node --check sw.js
+          node --check wisp-session-manager.js
           node --check tests/srcset-rewriter.test.cjs
+          node --check tests/wisp-session-manager.test.cjs
       - name: Run srcset regression tests
-        run: node --test tests/srcset-rewriter.test.cjs
+        run: node --test tests/srcset-rewriter.test.cjs tests/wisp-session-manager.test.cjs
