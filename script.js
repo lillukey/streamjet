@@ -31,7 +31,7 @@ const LIBCURL_MODULE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcur
 const SCRAMJET_CORE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.js";
 const SCRAMJET_WASM_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.wasm";
 const SCRAMJET_INJECT_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist/controller.inject.js";
-const SERVICE_WORKER_SCRIPT = "sw.js?v=20261218-startup-retry01";
+const SERVICE_WORKER_SCRIPT = "sw.js?v=20261220-wisp-session-rotation01";
 
 // Destination routing decisions survive transport recreation and page reloads.
 // Cache is hostname-based because the same host generally has the same relay reachability.
@@ -489,6 +489,18 @@ async function loadFallbackTransportModule() {
     return FallbackLibcurlClient;
 }
 
+function createRotatingWispClient(Client, wispUrl) {
+    const manager = window.StreamJetWispSession;
+    if (typeof manager?.RotatingWispClient !== "function") {
+        throw new Error("The Wisp session rotation helper did not load.");
+    }
+    return new manager.RotatingWispClient(
+        new Client({ wisp: wispUrl }),
+        wispUrl,
+        Client
+    );
+}
+
 class WispFailoverTransport {
     constructor(primary, primaryUrl, fallbackUrl) {
         this.primary = primary;
@@ -516,7 +528,7 @@ class WispFailoverTransport {
         if (!this.fallbackPromise) {
             this.fallbackPromise = (async () => {
                 const FallbackClient = await loadFallbackTransportModule();
-                const client = new FallbackClient({ wisp: this.fallbackUrl });
+                const client = createRotatingWispClient(FallbackClient, this.fallbackUrl);
                 await client.init();
                 console.info("[StatSJ failover] Backup transport ready:", this.fallbackUrl);
                 return client;
@@ -730,7 +742,7 @@ async function createWispTransport(wispUrl) {
     const Client = await loadTransportModule();
     const cloudUrl = WISPCLOUD_WISP;
     const primaryUrl = normalizedUrl;
-    const primary = new Client({ wisp: primaryUrl });
+    const primary = createRotatingWispClient(Client, primaryUrl);
 
     // Anura has its own one-way health-check fallback to Render Wisp.
     // When Render Wisp is selected directly (or Anura has switched to it),
