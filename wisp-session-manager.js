@@ -6,7 +6,7 @@
   "use strict";
 
   const RETRYABLE_CURL_CODES = new Set([28, 35, 52, 56]);
-  const ROTATION_CLOSE_CODES = new Set([73, 1006, 1012, 1013]);
+  const ROTATION_CLOSE_CODES = new Set([1006, 1012, 1013]);
   const ROTATION_ERROR_PATTERN =
     /too many subrequests|connection.?throttled|session.?rotat|wisp session|service restart|websocket.*closed|socket.*closed|connection reset|ssl connect error/i;
 
@@ -17,7 +17,8 @@
     seen.add(error);
 
     if (RETRYABLE_CURL_CODES.has(Number(error.code))) return true;
-    if (ROTATION_CLOSE_CODES.has(Number(error.code))) return true;
+    if (ROTATION_CLOSE_CODES.has(Number(error.closeCode))) return true;
+    if (Number(error.code) === 73 && /wisp|close|throttl|rotat/i.test(String(error.message || error))) return true;
     if (ROTATION_ERROR_PATTERN.test(String(error.message || error.reason || error))) return true;
     return isSessionRotationError(error.cause, seen, depth + 1);
   }
@@ -139,7 +140,7 @@
         (code, reason) => {
           if (terminal) return;
           terminal = true;
-          if (opened && isRotationClose(code, reason)) {
+          if (isRotationClose(code, reason)) {
             void this.rotate("Wisp WebSocket close " + code + ": " + reason, currentClient)
               .catch(error => console.warn("[StatSJ transport] Wisp close-triggered rotation failed:", error));
           }
