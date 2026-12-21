@@ -17,7 +17,7 @@
     seen.add(error);
 
     if (RETRYABLE_CURL_CODES.has(Number(error.code))) return true;
-    if (ROTATION_CLOSE_CODES.has(Number(error.closeCode))) return true;
+    if (ROTATION_CLOSE_CODES.has(Number(error.closeCode)) || ROTATION_CLOSE_CODES.has(Number(error.code))) return true;
     if (Number(error.code) === 73 && /wisp|close|throttl|rotat/i.test(String(error.message || error))) return true;
     if (ROTATION_ERROR_PATTERN.test(String(error.message || error.reason || error))) return true;
     return isSessionRotationError(error.cause, seen, depth + 1);
