@@ -64,7 +64,7 @@ test("curl error 35 recreates the Libcurl client before the next request retry",
         /error code 35/
     );
     assert.equal(rotating.generation, 1);
-    assert.equal(instances.length, 1);
+    assert.equal(instances.length, 2);
 
     const response = await rotating.request(new URL("https://cdn.example/asset"), "GET", null, [], undefined);
     assert.deepEqual(response, { ok: true, generation: 1 });
@@ -72,7 +72,8 @@ test("curl error 35 recreates the Libcurl client before the next request retry",
 });
 
 test("Wisp CLOSE 0x49 and Worker 1012 messages are classified as rotation errors", () => {
-    assert.equal(isSessionRotationError({ code: 73 }), true);
+    assert.equal(isSessionRotationError({ closeCode: 73 }), true);
+    assert.equal(isSessionRotationError(new Error("Wisp stream closed (reason 0x49)")), true);
     assert.equal(isSessionRotationError(new Error("Wisp connection throttled by server")), true);
     assert.equal(isSessionRotationError(new Error("Worker session rotation after code 1012")), true);
     assert.equal(isSessionRotationError(new Error("ordinary DNS error")), false);
@@ -106,10 +107,11 @@ test("simultaneous failed requests share one client recreation", async () => {
     const stale = rotating.client;
     const rotationA = rotating.rotate("close 1012", stale);
     const rotationB = rotating.rotate("close 1012", stale);
-    assert.equal(instances.length, 1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(instances.length, 2);
     releaseInit();
     await Promise.all([rotationA, rotationB]);
-    assert.equal(instances.length, 1);
+    assert.equal(instances.length, 2);
     assert.equal(rotating.generation, 1);
 });
 
