@@ -359,8 +359,9 @@ self.addEventListener("message", (event) => {
 });
 
 const RETRYABLE_CURL_ERROR_CODES = new Set([28, 35, 52, 56]);
+const RETRYABLE_WISP_CLOSE_CODES = new Set([73, 1006, 1012, 1013]);
 const RETRYABLE_SCRAMJET_ERROR_PATTERN =
-  /error\s+code\s*[:=]?\s*(?:28|35|52|56)\b|timed\s+out|empty\s+reply|connection\s+reset|SSL connect error/i;
+  /error\s+code\s*[:=]?\s*(?:28|35|52|56)\b|timed\s+out|empty\s+reply|connection\s+reset|SSL connect error|too many subrequests|connection.?throttled|session.?rotat|service restart|wisp.*closed|close.*(?:1012|0x49|73)|0x49/i;
 
 function isRetryableScramjetError(error, seen = new Set()) {
   if (!error || (typeof error !== "object" && typeof error !== "string")) {
@@ -375,6 +376,11 @@ function isRetryableScramjetError(error, seen = new Set()) {
   seen.add(error);
 
   if (RETRYABLE_CURL_ERROR_CODES.has(Number(error.code))) return true;
+  if (RETRYABLE_WISP_CLOSE_CODES.has(Number(error.closeCode))) return true;
+  if (Number(error.code) === 73 &&
+      /wisp|close|throttl|rotat/i.test(String(error.message || error))) return true;
+  if (RETRYABLE_WISP_CLOSE_CODES.has(Number(error.code)) &&
+      /wisp|close|throttl|rotat|service/i.test(String(error.message || error))) return true;
   if (RETRYABLE_SCRAMJET_ERROR_PATTERN.test(
     String(error.message || error)
   )) {
