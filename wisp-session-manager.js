@@ -8,7 +8,7 @@
   const RETRYABLE_CURL_CODES = new Set([28, 35, 52, 56]);
   const ROTATION_CLOSE_CODES = new Set([1006, 1012, 1013]);
   const ROTATION_ERROR_PATTERN =
-    /too many subrequests|connection.?throttled|session.?rotat|wisp session|service restart|websocket.*closed|socket.*closed|connection reset|ssl connect error/i;
+    /too many subrequests|connection.?throttled|session.?rotat|wisp session|wisp.*closed|service restart|websocket.*closed|socket.*closed|connection reset|ssl connect error|0x49|close.*(?:1012|0x49|73)/i;
 
   function isSessionRotationError(error, seen = new Set(), depth = 0) {
     if (depth > 5 || error == null) return false;
@@ -17,7 +17,7 @@
     seen.add(error);
 
     if (RETRYABLE_CURL_CODES.has(Number(error.code))) return true;
-    if (ROTATION_CLOSE_CODES.has(Number(error.closeCode)) || ROTATION_CLOSE_CODES.has(Number(error.code))) return true;
+    if (Number(error.closeCode) === 73 || ROTATION_CLOSE_CODES.has(Number(error.closeCode)) || ROTATION_CLOSE_CODES.has(Number(error.code))) return true;
     if (Number(error.code) === 73 && /wisp|close|throttl|rotat/i.test(String(error.message || error))) return true;
     if (ROTATION_ERROR_PATTERN.test(String(error.message || error.reason || error))) return true;
     return isSessionRotationError(error.cause, seen, depth + 1);
