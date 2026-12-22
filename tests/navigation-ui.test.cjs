@@ -227,7 +227,7 @@ test("trusted input in top-level and child frames allows the next location navig
   assert.equal(NavigationUi.installFrameInteractionListeners(childWindow, tab), true);
 
   for (const frameWindow of [topWindow, childWindow]) {
-    for (const type of ["pointerdown", "keydown"]) {
+    for (const type of ["pointerdown", "keydown", "click"]) {
       const registration = frameWindow.listeners.get(type);
       assert.deepEqual(registration.options, { capture: true, passive: true });
       registration.listener({ isTrusted: false });
@@ -249,6 +249,75 @@ test("trusted input in top-level and child frames allows the next location navig
   assert.equal(tab.userNavigationPending, false);
 });
 
+test("New Tab -> Search -> click Images -> Back twice -> Forward twice preserves all three entries", () => {
+  const searchUrl = "https://www.google.com/search?q=hi";
+  const imagesUrl = "https://www.google.com/search?q=hi&udm=2";
+  const fragmentUrl = "https://www.google.com/search?q=hi#images";
+  const tab = {
+    id: 50,
+    history: ["data:"],
+    historyIndex: 0,
+    userNavigationPending: false,
+    url: ""
+  };
+  const listeners = new Map();
+  const frameWindow = {
+    addEventListener(type, listener, options) {
+      listeners.set(type, { listener, options });
+    }
+  };
+
+  // New Tab search is an explicit address-bar/New Tab submission.
+  assert.equal(NavigationUi.recordUserNavigation(tab, searchUrl), true);
+  assert.deepEqual(tab.history, ["data:", searchUrl]);
+  assert.equal(tab.historyIndex, 1);
+
+  // Clicking Images marks the tab before any page-side handlers run.
+  assert.equal(NavigationUi.installFrameInteractionListeners(frameWindow, tab), true);
+  const clickListener = listeners.get("click");
+  assert.deepEqual(clickListener.options, { capture: true, passive: true });
+  clickListener.listener({ isTrusted: true });
+  assert.equal(tab.userNavigationPending, true);
+
+  // Old-URL callbacks, telemetry replaceState, and an interim fragment must
+  // not consume the click before the actual Images destination is reported.
+  assert.equal(NavigationUi.recordFrameNavigation(tab, searchUrl), false);
+  assert.equal(tab.userNavigationPending, true);
+  assert.equal(NavigationUi.recordTabHistory(tab, searchUrl, "replace"), true);
+  assert.equal(tab.userNavigationPending, true);
+  assert.equal(NavigationUi.recordTabHistory(tab, searchUrl + "&sca_esv=123", "replace"), false);
+  assert.equal(tab.userNavigationPending, true);
+  assert.equal(NavigationUi.recordFrameNavigation(tab, fragmentUrl), false);
+  assert.equal(tab.userNavigationPending, true);
+  assert.equal(NavigationUi.syncTabHistory(tab, searchUrl), true);
+  assert.equal(tab.userNavigationPending, true);
+
+  // The clicked Images destination is a distinct URL, even though Google
+  // keeps the same origin and pathname. It gets its own stack entry.
+  assert.equal(NavigationUi.recordFrameNavigation(tab, imagesUrl), true);
+  assert.deepEqual(tab.history, ["data:", searchUrl, imagesUrl]);
+  assert.equal(tab.historyIndex, 2);
+  assert.equal(tab.userNavigationPending, false);
+
+  const backToSearch = NavigationUi.moveTabHistory(tab, "back");
+  assert.equal(backToSearch.url, searchUrl);
+  assert.equal(tab.historyIndex, 1);
+  const backToNewTab = NavigationUi.moveTabHistory(tab, "back");
+  assert.equal(backToNewTab.isStartPage, true);
+  assert.equal(tab.historyIndex, 0);
+
+  const forwardToSearch = NavigationUi.moveTabHistory(tab, "forward");
+  assert.equal(forwardToSearch.url, searchUrl);
+  assert.equal(tab.historyIndex, 1);
+  const forwardToImages = NavigationUi.moveTabHistory(tab, "forward");
+  assert.equal(forwardToImages.url, imagesUrl);
+  assert.equal(tab.historyIndex, 2);
+
+  assert.deepEqual(tab.history, ["data:", searchUrl, imagesUrl]);
+  assert.equal(NavigationUi.getTabHistoryState(tab).canGoBack, true);
+  assert.equal(NavigationUi.getTabHistoryState(tab).canGoForward, false);
+});
+
 test("automatic location changes replace the current entry without an interaction", () => {
   const tab = {
     history: [startPageUrl, "https://example.com/start"],
@@ -257,6 +326,23 @@ test("automatic location changes replace the current entry without an interactio
   assert.equal(NavigationUi.recordFrameNavigation(tab, "https://example.com/final"), true);
   assert.deepEqual(tab.history, [startPageUrl, "https://example.com/final"]);
   assert.equal(tab.historyIndex, 1);
+});
+
+test("automatic redirects after clicking Images replace only the newly pushed Images slot", () => {
+  const searchUrl = "https://www.google.com/search?q=hi";
+  const imagesUrl = "https://www.google.com/search?q=hi&udm=2";
+  const redirectedUrl = "https://www.google.com/sorry/index?continue=images";
+  const tab = { history: ["data:"], historyIndex: 0 };
+
+  NavigationUi.recordUserNavigation(tab, searchUrl);
+  NavigationUi.markTabUserInteraction(tab);
+  assert.equal(NavigationUi.recordFrameNavigation(tab, imagesUrl), true);
+  assert.deepEqual(tab.history, ["data:", searchUrl, imagesUrl]);
+  assert.equal(tab.historyIndex, 2);
+
+  assert.equal(NavigationUi.recordFrameNavigation(tab, redirectedUrl), true);
+  assert.deepEqual(tab.history, ["data:", searchUrl, redirectedUrl]);
+  assert.equal(tab.historyIndex, 2);
 });
 
 test("a user-initiated location change pushes once and subsequent redirects replace", () => {

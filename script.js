@@ -1230,9 +1230,9 @@ function createTab(makeActive = true) {
                 this.tap(frameInstance.hooks.init.post, context => {
                     const navigationUi = window.StreamJetNavigationUi;
 
-                    // init.post also runs for child subcontexts. Their own
-                    // pointer/keyboard input must end the parent tab's redirect
-                    // grace just like input in the top-level document.
+                    // init.post also runs for child subcontexts. Capture click
+                    // as well as pointer/keyboard input before page handlers can
+                    // initiate an in-frame navigation.
                     navigationUi?.installFrameInteractionListeners(context.window, tab);
                     if (!context.isTopLevel) return;
 

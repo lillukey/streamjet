@@ -103,15 +103,34 @@
     return recordTabHistory(tab, candidateUrl, "push");
   }
 
+  function differsOnlyByHash(first, second) {
+    const left = parseHttpUrl(first);
+    const right = parseHttpUrl(second);
+    return Boolean(left && right &&
+      left.origin === right.origin &&
+      left.pathname === right.pathname &&
+      left.search === right.search &&
+      left.hash !== right.hash);
+  }
+
   function recordFrameNavigation(tab, candidateUrl) {
     if (!tab) return false;
     const destination = parseHttpUrl(candidateUrl);
     if (!destination) return false;
 
-    // The first location change following trusted frame input is a user
-    // navigation. Redirects after that first change replace its history slot.
+    const current = initializeTabHistory(tab)[tab.historyIndex];
+    const url = destination.href;
+
+    // Scramjet can report the old URL or a fragment while a clicked link is
+    // still navigating. Neither is the destination, so retain the gesture.
+    if (current === url || (tab.userNavigationPending && differsOnlyByHash(current, url))) {
+      return false;
+    }
+
+    // The first real destination after trusted frame input pushes. Every
+    // subsequent location change is an automatic redirect and replaces it.
     const mode = tab.userNavigationPending ? "push" : "replace";
-    return recordTabHistory(tab, destination.href, mode);
+    return recordTabHistory(tab, url, mode);
   }
 
   function markTabUserInteraction(tab) {
@@ -128,10 +147,9 @@
     const url = destination.href;
     const history = initializeTabHistory(tab);
     const current = history[tab.historyIndex];
-    if (mode === "replace") tab.userNavigationPending = false;
 
     if (current === url) {
-      if (mode === "push") tab.userNavigationPending = false;
+      // A duplicate URL callback is not a completed user navigation.
       applyTabHistoryEntry(tab, url);
       return true;
     }
@@ -144,12 +162,14 @@
       history.splice(tab.historyIndex + 1);
       history.push(url);
       tab.historyIndex = history.length - 1;
-      tab.userNavigationPending = false;
     } else {
       // Automatic redirects and replaceState path changes replace the
       // selected item without discarding the forward stack.
       history[tab.historyIndex] = url;
     }
+
+    // Consume the gesture only after a genuinely new destination was stored.
+    tab.userNavigationPending = false;
 
     return applyTabHistoryEntry(tab, url);
   }
@@ -163,10 +183,16 @@
     const history = initializeTabHistory(tab);
     const existingIndex = history.lastIndexOf(url);
     if (existingIndex !== -1) {
+      // The current URL can be re-reported immediately after a click. Do not
+      // consume that click unless this sync actually traversed to another slot.
+      if (existingIndex !== tab.historyIndex) tab.userNavigationPending = false;
       tab.historyIndex = existingIndex;
-      tab.userNavigationPending = false;
       return applyTabHistoryEntry(tab, url);
     }
+
+    // A sync callback can be the first observable report of a clicked
+    // destination. Route it through the same one-shot push decision.
+    if (tab.userNavigationPending) return recordFrameNavigation(tab, url);
 
     // Initial sync and popstate are reconciliation signals, not a request to
     // add a step. Unknown URLs replace the selected entry.
@@ -263,7 +289,7 @@
     };
 
     try {
-      for (const type of ["pointerdown", "keydown"]) {
+      for (const type of ["pointerdown", "keydown", "click"]) {
         frameWindow.addEventListener(type, noteInteraction, {
           capture: true,
           passive: true
