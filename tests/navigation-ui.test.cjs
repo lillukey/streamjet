@@ -238,3 +238,81 @@ test("New Tab -> search hi -> Back ignores late Scramjet URL feedback -> Forward
   assert.equal(NavigationUi.getTabHistoryState(tab).canGoBack, true);
   assert.equal(NavigationUi.getTabHistoryState(tab).canGoForward, false);
 });
+
+test("initial server redirect replaces the search entry so Back returns directly to New Tab", () => {
+  const startPageUrl = "data:text/html;base64,PGh0bWw+PC9odG1sPg==";
+  const searchUrl = "https://www.google.com/search?q=hi";
+  const redirectUrl = "https://www.google.com/sorry/index?continue=search";
+
+  const tab = {
+    id: 8,
+    title: "New Tab",
+    url: "",
+    localStartPage: true,
+    history: [startPageUrl],
+    historyIndex: 0,
+    awaitingInitialLoad: false,
+    pendingNavigationUrl: null
+  };
+
+  // The user's search is one navigation and occupies exactly one new slot.
+  assert.equal(NavigationUi.recordTabHistory(tab, searchUrl, "push"), true);
+  assert.deepEqual(tab.history, [startPageUrl, searchUrl]);
+  tab.awaitingInitialLoad = true;
+  tab.pendingNavigationUrl = searchUrl;
+
+  // A redirect URLchange arrives before the first document load completes.
+  // Even though the hook normally asks to push, it replaces the search slot.
+  assert.equal(NavigationUi.recordTabHistory(tab, redirectUrl, "push"), true);
+  assert.deepEqual(tab.history, [startPageUrl, redirectUrl]);
+  assert.equal(tab.historyIndex, 1);
+
+  // The final load also records the effective URL as a replacement, then
+  // completes the pending navigation state.
+  assert.equal(NavigationUi.recordTabHistory(tab, redirectUrl, "replace"), true);
+  tab.awaitingInitialLoad = false;
+  tab.pendingNavigationUrl = null;
+
+  const back = NavigationUi.moveTabHistory(tab, "back");
+  assert.equal(back.isStartPage, true);
+  assert.equal(back.url, startPageUrl);
+  assert.equal(tab.historyIndex, 0);
+  assert.equal(tab.localStartPage, true);
+  assert.equal(tab.url, "");
+  assert.equal(tab.title, "New Tab");
+  assert.deepEqual(tab.history, [startPageUrl, redirectUrl]);
+});
+
+test("redirects during Back/Forward traversal replace the traversed history slot", () => {
+  const startPageUrl = "data:text/html;base64,PGh0bWw+PC9odG1sPg==";
+  const firstUrl = "https://example.com/first";
+  const redirectedFirstUrl = "https://example.com/first-redirected";
+  const secondUrl = "https://example.com/second";
+  const tab = {
+    id: 9,
+    history: [startPageUrl, firstUrl, secondUrl],
+    historyIndex: 2,
+    awaitingInitialLoad: false,
+    pendingNavigationUrl: null
+  };
+
+  const back = NavigationUi.moveTabHistory(tab, "back");
+  assert.equal(back.url, firstUrl);
+  assert.equal(tab.awaitingInitialLoad, true);
+  assert.equal(tab.pendingNavigationUrl, firstUrl);
+
+  // sync/popstate can fire during the traversal; it must replace the selected
+  // slot, not find/push another entry and perturb the user's history position.
+  assert.equal(NavigationUi.syncTabHistory(tab, redirectedFirstUrl), true);
+  assert.deepEqual(tab.history, [startPageUrl, redirectedFirstUrl, secondUrl]);
+  assert.equal(tab.historyIndex, 1);
+  assert.equal(tab.pendingNavigationUrl, firstUrl);
+
+  const forward = NavigationUi.moveTabHistory(tab, "forward");
+  assert.equal(forward.url, secondUrl);
+  assert.equal(tab.awaitingInitialLoad, true);
+  assert.equal(tab.pendingNavigationUrl, secondUrl);
+  assert.equal(NavigationUi.recordTabHistory(tab, "https://example.com/second-final", "push"), true);
+  assert.deepEqual(tab.history, [startPageUrl, redirectedFirstUrl, "https://example.com/second-final"]);
+  assert.equal(tab.historyIndex, 2);
+});

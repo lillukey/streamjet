@@ -1205,6 +1205,8 @@ function createTab(makeActive = true) {
         loadStartTime: null,
         navigationTimeout: null,
         startPageUrl: null,
+        awaitingInitialLoad: false,
+        pendingNavigationUrl: null,
         history: ["data:"],
         historyIndex: 0
     };
@@ -1325,7 +1327,18 @@ function createTab(makeActive = true) {
         }
 
         if (!tab.localStartPage && tab.url) {
-            window.StreamJetNavigationUi?.recordTabHistory(tab, tab.url, "push");
+            const navigationUi = window.StreamJetNavigationUi;
+            const initialNavigationPending = navigationUi?.isInitialNavigationPending?.(tab) ||
+                tab.awaitingInitialLoad || Boolean(tab.pendingNavigationUrl);
+            navigationUi?.recordTabHistory(tab, tab.url, initialNavigationPending ? "replace" : "push");
+
+            // A load event marks the end of the initial document navigation.
+            // Clear the marker only after its final (possibly redirected) URL
+            // has been applied to the current history slot.
+            if (initialNavigationPending) {
+                tab.awaitingInitialLoad = false;
+                tab.pendingNavigationUrl = null;
+            }
         }
         updateTabsUI();
         updateAddressBar();
@@ -1466,6 +1479,12 @@ function navigateTabHistory(direction) {
     tab.loadError = false;
     tab.loading = !navigation.isStartPage;
     tab.loadStartTime = tab.loading ? Date.now() : null;
+    // moveTabHistory marks remote traversals as awaiting their first load;
+    // explicitly keep local start-page traversals out of that state.
+    if (navigation.isStartPage) {
+        tab.awaitingInitialLoad = false;
+        tab.pendingNavigationUrl = null;
+    }
 
     updateTabsUI();
     updateAddressBar();
@@ -1499,6 +1518,8 @@ function navigateTabHistory(direction) {
         }
     } catch (error) {
         tab.loading = false;
+        tab.awaitingInitialLoad = false;
+        tab.pendingNavigationUrl = null;
         clearTimeout(tab.navigationTimeout);
         const panel = document.getElementById("error");
         const message = document.getElementById("error-message");
@@ -1576,6 +1597,10 @@ function handleSubmit(url) {
     tab.localStartPage = false;
     tab.isNewTab = false;
     window.StreamJetNavigationUi?.recordTabHistory(tab, input, "push");
+    // The requested URL has already been pushed as this navigation's entry.
+    // Keep the marker active until iframe load so server redirects replace it.
+    tab.awaitingInitialLoad = true;
+    tab.pendingNavigationUrl = input;
 
     // Reflect the normalized destination immediately; waiting for urlchange
     // leaves the raw search text in the address bar while a request is pending.
@@ -1607,6 +1632,8 @@ function handleSubmit(url) {
         console.info("[StreamJet navigation] Scramjet frame URL:", tab.frame.frame.src);
     } catch (error) {
         tab.loading = false;
+        tab.awaitingInitialLoad = false;
+        tab.pendingNavigationUrl = null;
         clearTimeout(tab.navigationTimeout);
         showIframeLoading(false);
         const panel = document.getElementById("error");

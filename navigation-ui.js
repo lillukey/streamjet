@@ -78,6 +78,10 @@
     return true;
   }
 
+  function isInitialNavigationPending(tab) {
+    return Boolean(tab && (tab.awaitingInitialLoad || tab.pendingNavigationUrl));
+  }
+
   function recordTabHistory(tab, candidateUrl, mode = "push") {
     if (!tab) return false;
     let destination;
@@ -96,7 +100,10 @@
       return true;
     }
 
-    if (mode === "replace") {
+    // While a full document navigation is still settling, redirects belong
+    // to the same user navigation and must replace its current slot.
+    const effectiveMode = isInitialNavigationPending(tab) ? "replace" : mode;
+    if (effectiveMode === "replace") {
       history[tab.historyIndex] = url;
     } else {
       history.splice(tab.historyIndex + 1);
@@ -117,6 +124,13 @@
     if (destination.protocol !== "http:" && destination.protocol !== "https:") return false;
 
     const url = destination.href;
+    // A navigation traversal or first document load owns the selected slot.
+    // Even a sync/popstate callback must not jump to an older duplicate entry
+    // or append a redirect while that navigation is still loading.
+    if (isInitialNavigationPending(tab)) {
+      return recordTabHistory(tab, url, "replace");
+    }
+
     const history = initializeTabHistory(tab);
     const existingIndex = history.lastIndexOf(url);
     if (existingIndex !== -1) {
@@ -139,9 +153,15 @@
     const url = history[nextIndex];
     if (!applyTabHistoryEntry(tab, url)) return null;
 
+    // Back/Forward starts a new document navigation for remote entries. Any
+    // immediate server redirect must replace this selected history slot.
+    const isStartPage = isStartPageHistoryEntry(url);
+    tab.awaitingInitialLoad = !isStartPage;
+    tab.pendingNavigationUrl = isStartPage ? null : url;
+
     return {
       url,
-      isStartPage: isStartPageHistoryEntry(url),
+      isStartPage,
       historyIndex: tab.historyIndex,
       canGoBack: tab.historyIndex > 0,
       canGoForward: tab.historyIndex < history.length - 1
@@ -232,6 +252,7 @@
     focusFrame,
     getTabHistoryState,
     initializeTabHistory,
+    isInitialNavigationPending,
     moveTabHistory,
     recordTabHistory,
     setStartPageHistoryEntry,
