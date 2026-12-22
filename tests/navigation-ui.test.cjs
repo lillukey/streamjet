@@ -287,7 +287,7 @@ test("New Tab -> Search -> click Images -> Back twice -> Forward twice preserves
   assert.equal(tab.userNavigationPending, true);
   assert.equal(NavigationUi.recordTabHistory(tab, searchUrl + "&sca_esv=123", "replace"), false);
   assert.equal(tab.userNavigationPending, true);
-  assert.equal(NavigationUi.recordFrameNavigation(tab, fragmentUrl), false);
+  assert.equal(NavigationUi.recordTabHistory(tab, fragmentUrl, "replace"), false);
   assert.equal(tab.userNavigationPending, true);
   assert.equal(NavigationUi.syncTabHistory(tab, searchUrl), true);
   assert.equal(tab.userNavigationPending, true);

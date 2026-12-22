@@ -103,16 +103,6 @@
     return recordTabHistory(tab, candidateUrl, "push");
   }
 
-  function differsOnlyByHash(first, second) {
-    const left = parseHttpUrl(first);
-    const right = parseHttpUrl(second);
-    return Boolean(left && right &&
-      left.origin === right.origin &&
-      left.pathname === right.pathname &&
-      left.search === right.search &&
-      left.hash !== right.hash);
-  }
-
   function recordFrameNavigation(tab, candidateUrl) {
     if (!tab) return false;
     const destination = parseHttpUrl(candidateUrl);
@@ -121,11 +111,9 @@
     const current = initializeTabHistory(tab)[tab.historyIndex];
     const url = destination.href;
 
-    // Scramjet can report the old URL or a fragment while a clicked link is
-    // still navigating. Neither is the destination, so retain the gesture.
-    if (current === url || (tab.userNavigationPending && differsOnlyByHash(current, url))) {
-      return false;
-    }
+    // Scramjet can report the old URL while a clicked link is still
+    // navigating. That duplicate must not consume the pending gesture.
+    if (current === url) return false;
 
     // The first real destination after trusted frame input pushes. Every
     // subsequent location change is an automatic redirect and replaces it.

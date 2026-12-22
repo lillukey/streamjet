@@ -1261,7 +1261,10 @@ function createTab(makeActive = true) {
                     );
                     context.window.addEventListener(
                         "hashchange",
-                        () => notify(context.client.url.href, "navigate"),
+                        // A hashchange can be an interim URL tweak before the
+                        // actual location navigation hook reports its destination.
+                        // Reconcile it as replace-only; do not consume a click.
+                        () => notify(context.client.url.href, "replace"),
                         { capture: true }
                     );
                 });
