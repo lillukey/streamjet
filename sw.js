@@ -1,5 +1,9 @@
 const ENABLE_ADBLOCK = true;
 
+// Bound retry bursts separately from ordinary first-attempt fetch concurrency.
+importScripts("./retry-policy.js?v=20261222-retry-gate01");
+const scramjetRetrySemaphore = self.StreamJetRetryPolicy.createRetrySemaphore(6);
+
 // Scramjet 2.x service worker, matching the official MercuryWorkshop demo.
 // The Controller worker owns proxy routing; keep this handler intentionally small.
 importScripts(
@@ -397,35 +401,53 @@ async function routeWithScramjetRetry(event) {
     (method === "GET" || method === "HEAD") && !request.body;
   const retryTarget = extractScramjetDestination(request.url)?.href || request.url;
   let retries = 0;
+  let releaseRetrySlot = null;
 
-  while (true) {
-    try {
-      const response = await self.$scramjetController.route(event);
-      let hasTransientResponseError = false;
+  try {
+    while (true) {
+      try {
+        const response = await self.$scramjetController.route(event);
+        let hasTransientResponseError = false;
 
-      if (canRetry && response.status === 500) {
-        try {
-          const responseText = await response.clone().text();
-          hasTransientResponseError = isRetryableScramjetError(responseText);
-        } catch {
-          // If the diagnostic body cannot be read, preserve the original response.
+        if (canRetry && response.status === 500) {
+          try {
+            const responseText = await response.clone().text();
+            hasTransientResponseError = isRetryableScramjetError(responseText);
+          } catch {
+            // If the diagnostic body cannot be read, preserve the original response.
+          }
+        }
+
+        // A retry permit covers the backoff and the retry attempt itself.
+        if (releaseRetrySlot) {
+          releaseRetrySlot();
+          releaseRetrySlot = null;
+        }
+
+        if (!hasTransientResponseError || retries >= 2) {
+          return response;
+        }
+      } catch (error) {
+        if (releaseRetrySlot) {
+          releaseRetrySlot();
+          releaseRetrySlot = null;
+        }
+        if (!canRetry || !isRetryableScramjetError(error) || retries >= 2) {
+          throw error;
         }
       }
 
-      if (!hasTransientResponseError || retries >= 2) {
-        return response;
-      }
-    } catch (error) {
-      if (!canRetry || !isRetryableScramjetError(error) || retries >= 2) {
-        throw error;
-      }
-    }
+      retries += 1;
+      console.warn(
+        `[StatSJ retry] Transient navigation failure for ${retryTarget}; retrying request ${retries}/2.`
+      );
 
-    retries += 1;
-    console.warn(
-      `[StatSJ retry] Transient navigation failure for ${retryTarget}; retrying request ${retries}/2.`
-    );
-    await new Promise((resolve) => setTimeout(resolve, retries === 1 ? 200 : 500));
+      releaseRetrySlot = await scramjetRetrySemaphore.acquire();
+      const delayMs = self.StreamJetRetryPolicy.getJitteredRetryDelayMs(retries);
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+  } finally {
+    if (releaseRetrySlot) releaseRetrySlot();
   }
 }
 

@@ -162,3 +162,81 @@ test("a non-transient request error leaves the active client untouched", async (
     );
     assert.equal(rotating.generation, 0);
 });
+
+test("TypeError messages without .code classify curl 28, 35, 52, and 56", () => {
+    for (const code of [28, 35, 52, 56]) {
+        const error = new TypeError("Request failed with error code " + code + ": transport failure");
+        assert.equal(Object.hasOwn(error, "code"), false);
+        assert.equal(isSessionRotationError(error), true, "curl error " + code);
+    }
+    assert.equal(isSessionRotationError(new TypeError("Timeout was reached")), true);
+    assert.equal(isSessionRotationError(new TypeError("Empty reply from server")), true);
+});
+
+test("rotation constructs replacement Libcurl clients with the bounded connection pool", async () => {
+    const { MockClient, instances } = makeFactory(() => makeClient());
+    const first = new MockClient({
+        wisp: "wss://wisp.example/",
+        connections: [32, 24, 6]
+    });
+    const rotating = new RotatingWispClient(first, "wss://wisp.example/", MockClient);
+    await rotating.init();
+    await rotating.rotate("test bounded pool", first);
+
+    assert.deepEqual(instances[1].options, {
+        wisp: "wss://wisp.example/",
+        connections: [32, 24, 6]
+    });
+});
+
+test("retired HTTPSession closes only after in-flight response bodies drain", async () => {
+    let sourceController;
+    let oldSessionCloseCalls = 0;
+    const first = makeClient({
+        request() {
+            return {
+                status: 200,
+                body: new ReadableStream({
+                    start(controller) {
+                        sourceController = controller;
+                    }
+                })
+            };
+        }
+    });
+    first.session = {
+        close() {
+            oldSessionCloseCalls++;
+        }
+    };
+
+    const { MockClient } = makeFactory(() => {
+        const client = makeClient();
+        client.session = { close() {} };
+        return client;
+    });
+    const rotating = new RotatingWispClient(first, "wss://wisp.example/", MockClient);
+    await rotating.init();
+
+    const response = await rotating.request(
+        new URL("https://cdn.example/stream"),
+        "GET",
+        null,
+        [],
+        undefined
+    );
+    assert.equal(oldSessionCloseCalls, 0);
+
+    await rotating.rotate("manual generation change", first);
+    assert.equal(oldSessionCloseCalls, 0, "retired session must remain open while its body is active");
+
+    const reader = response.body.getReader();
+    sourceController.enqueue(new Uint8Array([1, 2, 3]));
+    sourceController.close();
+    assert.deepEqual(await reader.read(), {
+        value: new Uint8Array([1, 2, 3]),
+        done: false
+    });
+    assert.equal((await reader.read()).done, true);
+    assert.equal(oldSessionCloseCalls, 1, "session closes after the final response body completes");
+});

@@ -10,8 +10,11 @@ on:
       - "script.js"
       - "sw.js"
       - "wisp-session-manager.js"
+      - "retry-policy.js"
       - "index.html"
       - "tests/srcset-rewriter.test.cjs"
+      - "tests/wisp-session-manager.test.cjs"
+      - "tests/retry-policy.test.cjs"
       - ".github/workflows/srcset-rewriter.yml"
   pull_request:
     paths:
@@ -19,8 +22,10 @@ on:
       - "script.js"
       - "sw.js"
       - "wisp-session-manager.js"
+      - "retry-policy.js"
       - "tests/srcset-rewriter.test.cjs"
       - "tests/wisp-session-manager.test.cjs"
+      - "tests/retry-policy.test.cjs"
       - ".github/workflows/srcset-rewriter.yml"
   workflow_dispatch:
 
@@ -43,7 +48,9 @@ jobs:
           node --check script.js
           node --check sw.js
           node --check wisp-session-manager.js
+          node --check retry-policy.js
           node --check tests/srcset-rewriter.test.cjs
           node --check tests/wisp-session-manager.test.cjs
-      - name: Run srcset regression tests
-        run: node --test tests/srcset-rewriter.test.cjs tests/wisp-session-manager.test.cjs
+          node --check tests/retry-policy.test.cjs
+      - name: Run srcset and Wisp transport regression tests
+        run: node --test tests/srcset-rewriter.test.cjs tests/wisp-session-manager.test.cjs tests/retry-policy.test.cjs

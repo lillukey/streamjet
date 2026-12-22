@@ -495,7 +495,7 @@ function createRotatingWispClient(Client, wispUrl) {
         throw new Error("The Wisp session rotation helper did not load.");
     }
     return new manager.RotatingWispClient(
-        new Client({ wisp: wispUrl }),
+        new Client({ wisp: wispUrl, connections: [32, 24, 6] }),
         wispUrl,
         Client
     );
