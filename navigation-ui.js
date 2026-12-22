@@ -11,6 +11,12 @@
     return true;
   }
 
+  function blurAddressBarForFrameNavigation(addressBar, activeElement) {
+    // Do not steal the user's focus or discard text while they are editing.
+    if (activeElement === addressBar) return false;
+    return blurAddressBar(addressBar);
+  }
+
   function focusFrame(frameElement) {
     if (!frameElement ||
         frameElement.isConnected === false ||
@@ -53,5 +59,5 @@
     return true;
   }
 
-  return { blurAddressBar, focusFrame, syncTabUrl };
+  return { blurAddressBar, blurAddressBarForFrameNavigation, focusFrame, syncTabUrl };
 });

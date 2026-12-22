@@ -12,6 +12,16 @@ test("navigation submission blurs the address bar immediately", () => {
   assert.equal(blurCalls, 1);
 });
 
+test("frame navigation blurs the address bar unless the user is actively editing", () => {
+  let blurCalls = 0;
+  const addressBar = { blur() { blurCalls++; } };
+
+  assert.equal(NavigationUi.blurAddressBarForFrameNavigation(addressBar, {}), true);
+  assert.equal(blurCalls, 1);
+  assert.equal(NavigationUi.blurAddressBarForFrameNavigation(addressBar, addressBar), false);
+  assert.equal(blurCalls, 1);
+});
+
 test("navigation focuses the visible active iframe after frame.go", () => {
   let focusCalls = 0;
   const frame = {

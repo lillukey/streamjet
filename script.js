@@ -1162,12 +1162,16 @@ function updateTabUrlFromFrame(tab, url) {
     if (!navigationUi) return false;
 
     const addressBar = document.getElementById("address-bar");
+    const activeElement = document.activeElement;
+    if (tab.id === activeTabId) {
+        navigationUi.blurAddressBarForFrameNavigation(addressBar, activeElement);
+    }
     const updated = navigationUi.syncTabUrl(
         tab,
         url,
         activeTabId,
         addressBar,
-        document.activeElement
+        activeElement
     );
     if (!updated) return false;
 
