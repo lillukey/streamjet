@@ -1011,6 +1011,9 @@ async function initializeBrowser() {
     elements.reloadBtn.onclick = () => {
         const tab = getActiveTab();
         if (!tab?.frame || typeof tab.frame.reload !== "function") return;
+        window.StreamJetNavigationUi?.beginTabNavigation(tab, tab.url);
+        tab.loading = true;
+        startNavigationTimeout(tab);
         tab.frame.reload();
     };
     elements.homeBtn.onclick = () => window.location.assign(getBasePath());
@@ -1172,6 +1175,8 @@ function updateTabUrlFromFrame(tab, url, historyAction = "push") {
     let updated = false;
     if (historyAction === "sync") {
         updated = navigationUi.syncTabHistory(tab, url);
+    } else if (historyAction === "navigate") {
+        updated = navigationUi.recordFrameNavigation(tab, url);
     } else {
         updated = navigationUi.recordTabHistory(tab, url, historyAction);
     }
@@ -1207,6 +1212,10 @@ function createTab(makeActive = true) {
         startPageUrl: null,
         awaitingInitialLoad: false,
         pendingNavigationUrl: null,
+        redirectReplaceUntil: 0,
+        redirectGraceCancelled: false,
+        userInteracted: false,
+        historyMutationMode: null,
         history: ["data:"],
         historyIndex: 0
     };
@@ -1224,28 +1233,31 @@ function createTab(makeActive = true) {
 
             install(frameInstance) {
                 this.tap(frameInstance.hooks.init.post, context => {
+                    const navigationUi = window.StreamJetNavigationUi;
+
+                    // init.post also runs for child subcontexts. Their own
+                    // pointer/keyboard input must end the parent tab's redirect
+                    // grace just like input in the top-level document.
+                    navigationUi?.installFrameInteractionListeners(context.window, tab);
                     if (!context.isTopLevel) return;
+
+                    // Scramjet reports both History API methods as type=history.
+                    // Wrap each method so the lifecycle callback can distinguish
+                    // pushState (new entry) from replaceState (current entry).
+                    navigationUi?.installHistoryMutationTracking(context.window.history, tab);
 
                     const notify = (url, action = "push") => {
                         updateTabUrlFromFrame(tab, url || context.client.url.href, action);
                     };
 
-                    // Treat real input inside the proxied page as the end of an
-                    // automatic redirect chain. This allows subsequent clicked
-                    // links, forms, and keyboard-driven navigation to push entries.
-                    const noteInteraction = event => {
-                        if (event?.isTrusted === false) return;
-                        window.StreamJetNavigationUi?.markTabUserInteraction(tab);
-                    };
-                    for (const type of ["pointerdown", "touchstart", "keydown", "click", "submit"]) {
-                        context.window.addEventListener(type, noteInteraction, true);
-                    }
-
                     notify(context.client.url.href, "sync");
                     this.tap(context.client.hooks.lifecycle.navigate, (hookContext, props) => {
-                        // Scramjet emits lifecycle.navigate for location, History
-                        // API, and fragment changes; append the resulting entry.
-                        notify(props.url, "push");
+                        const action = hookContext.type === "history"
+                            ? (tab.historyMutationMode || "push")
+                            : hookContext.type === "location"
+                                ? "navigate"
+                                : "push";
+                        notify(props.url, action);
                     });
                     context.window.addEventListener(
                         "popstate",
@@ -1343,10 +1355,10 @@ function createTab(makeActive = true) {
                 tab.awaitingInitialLoad || Boolean(tab.pendingNavigationUrl);
             navigationUi?.recordTabHistory(tab, tab.url, redirectReplaceActive ? "replace" : "push");
 
-            // A load ends the initial-load phase, not the redirect-chain window.
-            // Later automatic redirect load/urlchange events still replace the
-            // same slot until user input or the short redirect window expires.
-            navigationUi?.completeTabInitialLoad?.(tab);
+            // Each initial document load renews the post-load redirect grace.
+            // Automatic location/redirect hops during this window keep replacing
+            // the selected slot until a real pointer or keyboard interaction.
+            navigationUi?.completeTabInitialLoad?.(tab, Date.now());
         }
         updateTabsUI();
         updateAddressBar();
@@ -1369,6 +1381,7 @@ function startNavigationTimeout(tab) {
         if (!tab.loading) return;
         tab.loading = false;
         tab.loadError = true;
+        window.StreamJetNavigationUi?.cancelTabRedirectGrace(tab);
         if (tab.id === activeTabId) {
             showIframeLoading(false);
             const error = document.getElementById("error");
@@ -1526,9 +1539,7 @@ function navigateTabHistory(direction) {
         }
     } catch (error) {
         tab.loading = false;
-        window.StreamJetNavigationUi?.completeTabInitialLoad(tab);
-        tab.redirectReplaceUntil = 0;
-        tab.userInteracted = true;
+        window.StreamJetNavigationUi?.cancelTabRedirectGrace(tab);
         clearTimeout(tab.navigationTimeout);
         const panel = document.getElementById("error");
         const message = document.getElementById("error-message");
@@ -1637,9 +1648,7 @@ function handleSubmit(url) {
         console.info("[StreamJet navigation] Scramjet frame URL:", tab.frame.frame.src);
     } catch (error) {
         tab.loading = false;
-        window.StreamJetNavigationUi?.completeTabInitialLoad(tab);
-        tab.redirectReplaceUntil = 0;
-        tab.userInteracted = true;
+        window.StreamJetNavigationUi?.cancelTabRedirectGrace(tab);
         clearTimeout(tab.navigationTimeout);
         showIframeLoading(false);
         const panel = document.getElementById("error");

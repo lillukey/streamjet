@@ -390,3 +390,164 @@ test("a real interaction ends redirect replacement so later navigation gets a ne
   assert.deepEqual(tab.history, [startPageUrl, siteA, siteB]);
   assert.equal(tab.historyIndex, 2);
 });
+
+
+test("post-load automatic location redirects replace the current slot for the refreshed grace window", () => {
+  const startPageUrl = "data:text/html;base64,PGh0bWw+PC9odG1sPg==";
+  const siteA = "https://www.google.com/search?q=hi";
+  const siteB = "https://www.google.com/search?q=hi&sa=X&sca_esv=tracking";
+  const tab = { history: [startPageUrl], historyIndex: 0 };
+
+  assert.equal(NavigationUi.recordUserNavigation(tab, siteA, 1_000), true);
+  assert.deepEqual(tab.history, [startPageUrl, siteA]);
+  assert.equal(NavigationUi.completeTabInitialLoad(tab, 1_100), true);
+  assert.equal(tab.redirectReplaceUntil, 3_600);
+  assert.equal(tab.awaitingInitialLoad, false);
+
+  // Location navigation after load is still automatic and replaces A with B.
+  assert.equal(NavigationUi.recordFrameNavigation(tab, siteB, 1_300), true);
+  assert.deepEqual(tab.history, [startPageUrl, siteB]);
+  assert.equal(tab.historyIndex, 1);
+  assert.equal(NavigationUi.completeTabInitialLoad(tab, 1_450), true);
+
+  const back = NavigationUi.moveTabHistory(tab, "back", 1_500);
+  assert.equal(back.isStartPage, true);
+  assert.equal(tab.historyIndex, 0);
+  assert.equal(tab.localStartPage, true);
+  assert.deepEqual(tab.history, [startPageUrl, siteB]);
+});
+
+test("pointerdown and keydown in top-level or child frame contexts clear redirect grace passively", () => {
+  const tab = {
+    redirectReplaceUntil: 5_000,
+    awaitingInitialLoad: true,
+    pendingNavigationUrl: "https://example.com/",
+    userInteracted: false
+  };
+  const makeWindow = () => {
+    const listeners = new Map();
+    return {
+      listeners,
+      addEventListener(type, listener, options) {
+        listeners.set(type, { listener, options });
+      }
+    };
+  };
+
+  const topWindow = makeWindow();
+  const childWindow = makeWindow();
+  assert.equal(NavigationUi.installFrameInteractionListeners(topWindow, tab), true);
+  assert.equal(NavigationUi.installFrameInteractionListeners(childWindow, tab), true);
+
+  for (const frameWindow of [topWindow, childWindow]) {
+    for (const type of ["pointerdown", "keydown"]) {
+      const registration = frameWindow.listeners.get(type);
+      assert.deepEqual(registration.options, { capture: true, passive: true });
+      registration.listener({ isTrusted: false });
+      assert.equal(tab.redirectReplaceUntil, 5_000);
+      registration.listener({ isTrusted: true });
+      assert.equal(tab.redirectReplaceUntil, 0);
+      assert.equal(tab.awaitingInitialLoad, false);
+      assert.equal(tab.pendingNavigationUrl, null);
+      assert.equal(tab.userInteracted, true);
+
+      // Restore the state to exercise the other listener/context.
+      tab.redirectReplaceUntil = 5_000;
+      tab.awaitingInitialLoad = true;
+      tab.pendingNavigationUrl = "https://example.com/";
+      tab.userInteracted = false;
+      tab.redirectGraceCancelled = false;
+    }
+  }
+});
+
+test("History replaceState always replaces; pushState after interaction creates an entry", () => {
+  const startPageUrl = "data:text/html;base64,PGh0bWw+PC9odG1sPg==";
+  const currentUrl = "https://example.com/current";
+  const forwardUrl = "https://example.com/forward";
+  const replacedUrl = "https://example.com/current?tracking=1";
+  const pushedUrl = "https://example.com/next";
+  const tab = {
+    history: [startPageUrl, currentUrl, forwardUrl],
+    historyIndex: 1,
+    userInteracted: true,
+    redirectGraceCancelled: true,
+    redirectReplaceUntil: 0
+  };
+  const dispatch = url => NavigationUi.recordTabHistory(
+    tab,
+    url,
+    tab.historyMutationMode || "push",
+    10_000
+  );
+  const history = {
+    pushState(_state, _title, url) { dispatch(url); },
+    replaceState(_state, _title, url) { dispatch(url); }
+  };
+
+  assert.equal(NavigationUi.installHistoryMutationTracking(history, tab), true);
+  history.replaceState(null, "", replacedUrl);
+  assert.deepEqual(tab.history, [startPageUrl, replacedUrl, forwardUrl]);
+  assert.equal(tab.historyIndex, 1);
+
+  history.pushState(null, "", pushedUrl);
+  assert.deepEqual(tab.history, [startPageUrl, replacedUrl, pushedUrl]);
+  assert.equal(tab.historyIndex, 2);
+});
+
+test("automatic redirect replacement preserves forward entries on Back and Forward traversals", () => {
+  const startPageUrl = "data:text/html;base64,PGh0bWw+PC9odG1sPg==";
+  const a = "https://example.com/a";
+  const aRedirect = "https://example.com/a-final";
+  const b = "https://example.com/b";
+  const bRedirect = "https://example.com/b-final";
+  const c = "https://example.com/c";
+  const tab = {
+    history: [startPageUrl, a, b, c],
+    historyIndex: 2,
+    userInteracted: false,
+    redirectGraceCancelled: false
+  };
+
+  const back = NavigationUi.moveTabHistory(tab, "back", 20_000);
+  assert.equal(back.url, a);
+  assert.equal(NavigationUi.recordFrameNavigation(tab, aRedirect, 20_100), true);
+  assert.deepEqual(tab.history, [startPageUrl, aRedirect, b, c]);
+  assert.equal(tab.historyIndex, 1);
+  assert.equal(tab.history[2], b);
+  assert.equal(tab.history[3], c);
+
+  const forward = NavigationUi.moveTabHistory(tab, "forward", 20_200);
+  assert.equal(forward.url, b);
+  assert.equal(NavigationUi.recordFrameNavigation(tab, bRedirect, 20_300), true);
+  assert.deepEqual(tab.history, [startPageUrl, aRedirect, bRedirect, c]);
+  assert.equal(tab.historyIndex, 2);
+  assert.equal(tab.history[3], c);
+});
+
+test("hash-only navigation pushes after interaction while query tracking replaceState preserves the slot", () => {
+  const startPageUrl = "data:text/html;base64,PGh0bWw+PC9odG1sPg==";
+  const pageUrl = "https://example.com/articles";
+  const hashUrl = "https://example.com/articles#section";
+  const trackedUrl = "https://example.com/articles#section?source=tracking";
+  const tab = {
+    history: [startPageUrl, pageUrl],
+    historyIndex: 1,
+    userInteracted: true,
+    redirectGraceCancelled: true,
+    redirectReplaceUntil: 0
+  };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, hashUrl, "push", 30_000), true);
+  assert.deepEqual(tab.history, [startPageUrl, pageUrl, hashUrl]);
+  assert.equal(NavigationUi.recordTabHistory(tab, trackedUrl, "replace", 30_100), true);
+  assert.deepEqual(tab.history, [startPageUrl, pageUrl, trackedUrl]);
+  assert.equal(tab.historyIndex, 2);
+
+  const backToPage = NavigationUi.moveTabHistory(tab, "back", 30_200);
+  assert.equal(backToPage.url, pageUrl);
+  const backToNewTab = NavigationUi.moveTabHistory(tab, "back", 30_300);
+  assert.equal(backToNewTab.isStartPage, true);
+  assert.equal(tab.historyIndex, 0);
+  assert.deepEqual(tab.history, [startPageUrl, pageUrl, trackedUrl]);
+});
