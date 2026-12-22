@@ -1230,9 +1230,9 @@ function createTab(makeActive = true) {
                 this.tap(frameInstance.hooks.init.post, context => {
                     const navigationUi = window.StreamJetNavigationUi;
 
-                    // init.post also runs for child subcontexts. Capture click
-                    // as well as pointer/keyboard input before page handlers can
-                    // initiate an in-frame navigation.
+                    // init.post also runs for child subcontexts. Capture trusted
+                    // navigation gestures and form submissions before page handlers
+                    // initiate navigation; classify other input as non-navigating.
                     navigationUi?.installFrameInteractionListeners(context.window, tab);
                     if (!context.isTopLevel) return;
 
@@ -1261,10 +1261,9 @@ function createTab(makeActive = true) {
                     );
                     context.window.addEventListener(
                         "hashchange",
-                        // A hashchange can be an interim URL tweak before the
-                        // actual location navigation hook reports its destination.
-                        // Reconcile it as replace-only; do not consume a click.
-                        () => notify(context.client.url.href, "replace"),
+                        // A trusted same-document anchor click is a genuine
+                        // navigation; programmatic hash changes remain replace-only.
+                        () => notify(context.client.url.href, "navigate"),
                         { capture: true }
                     );
                 });

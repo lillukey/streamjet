@@ -227,19 +227,24 @@ test("trusted input in top-level and child frames allows the next location navig
   assert.equal(NavigationUi.installFrameInteractionListeners(childWindow, tab), true);
 
   for (const frameWindow of [topWindow, childWindow]) {
-    for (const type of ["pointerdown", "keydown", "click"]) {
+    for (const type of ["pointerdown", "keydown", "click", "submit"]) {
       const registration = frameWindow.listeners.get(type);
       assert.deepEqual(registration.options, { capture: true, passive: true });
-      registration.listener({ isTrusted: false });
+      registration.listener({ isTrusted: false, key: "Enter", button: 0 });
       assert.equal(tab.userNavigationPending, false);
-      registration.listener({ isTrusted: true });
+      registration.listener({
+        isTrusted: true,
+        key: "Enter",
+        button: 0,
+        target: { tagName: "INPUT", getAttribute: name => name === "type" ? "search" : null }
+      });
       assert.equal(tab.userNavigationPending, true);
-      tab.userNavigationPending = false;
+      NavigationUi.clearTabUserNavigation(tab);
     }
   }
 
   NavigationUi.recordUserNavigation(tab, "https://example.com/first");
-  NavigationUi.markTabUserInteraction(tab);
+  NavigationUi.markTabUserInteraction(tab, { kind: "link" });
   assert.equal(NavigationUi.recordFrameNavigation(tab, "https://example.com/second"), true);
   assert.deepEqual(tab.history, [
     startPageUrl,
@@ -261,7 +266,15 @@ test("New Tab -> Search -> click Images -> Back twice -> Forward twice preserves
     url: ""
   };
   const listeners = new Map();
+  const anchor = {
+    tagName: "A",
+    getAttribute(name) {
+      if (name === "href") return imagesUrl;
+      return null;
+    }
+  };
   const frameWindow = {
+    location: { href: searchUrl },
     addEventListener(type, listener, options) {
       listeners.set(type, { listener, options });
     }
@@ -276,7 +289,11 @@ test("New Tab -> Search -> click Images -> Back twice -> Forward twice preserves
   assert.equal(NavigationUi.installFrameInteractionListeners(frameWindow, tab), true);
   const clickListener = listeners.get("click");
   assert.deepEqual(clickListener.options, { capture: true, passive: true });
-  clickListener.listener({ isTrusted: true });
+  clickListener.listener({
+    isTrusted: true,
+    target: anchor,
+    composedPath: () => [anchor]
+  });
   assert.equal(tab.userNavigationPending, true);
 
   // Old-URL callbacks, telemetry replaceState, and an interim fragment must
@@ -318,6 +335,183 @@ test("New Tab -> Search -> click Images -> Back twice -> Forward twice preserves
   assert.equal(NavigationUi.getTabHistoryState(tab).canGoForward, false);
 });
 
+test("non-navigation gestures expire and cannot make a later background redirect push", () => {
+  const base = "https://example.com/page";
+  const redirected = "https://example.com/background-refresh";
+  const tab = { history: [startPageUrl, base], historyIndex: 1 };
+  const listeners = new Map();
+  const frameWindow = {
+    addEventListener(type, listener) { listeners.set(type, listener); }
+  };
+
+  NavigationUi.installFrameInteractionListeners(frameWindow, tab);
+  listeners.get("keydown")({ isTrusted: true, key: "ArrowDown" });
+  assert.equal(tab.userNavigationPending, undefined);
+  listeners.get("keydown")({ isTrusted: true, key: "h" });
+  assert.equal(tab.userNavigationPending, undefined);
+
+  listeners.get("pointerdown")({ isTrusted: true, button: 0, target: { tagName: "DIV" } });
+  listeners.get("click")({ isTrusted: true, target: { tagName: "DIV" } });
+  assert.equal(NavigationUi.isUserNavigationPending(tab, Date.now()), true);
+  assert.equal(NavigationUi.isUserNavigationPending(
+    tab,
+    Date.now() + NavigationUi.USER_NAVIGATION_INTENT_TTL_MS + 1
+  ), false);
+  assert.equal(tab.userNavigationPending, false);
+
+  NavigationUi.markTabUserInteraction(tab, { kind: "link", now: 100 });
+  assert.equal(NavigationUi.recordFrameNavigation(tab, redirected, 10_100), true);
+  assert.deepEqual(tab.history, [startPageUrl, redirected]);
+  assert.equal(tab.historyIndex, 1);
+  assert.equal(tab.userNavigationPending, false);
+});
+
+test("Enter and submit events push changed search parameters when pages use replaceState", () => {
+  const first = "https://duckduckgo.com/?q=first";
+  const second = "https://duckduckgo.com/?q=second";
+  const third = "https://duckduckgo.com/?q=third";
+  const tab = { history: [startPageUrl, first], historyIndex: 1 };
+  const listeners = new Map();
+  const form = { tagName: "FORM", getAttribute: () => null };
+  const input = { tagName: "INPUT", getAttribute: name => name === "type" ? "search" : null, parentNode: form };
+  const button = { tagName: "BUTTON", getAttribute: name => name === "type" ? "submit" : null, parentNode: form };
+  const frameWindow = { addEventListener(type, listener) { listeners.set(type, listener); } };
+  NavigationUi.installFrameInteractionListeners(frameWindow, tab);
+
+  listeners.get("keydown")({
+    isTrusted: true, key: "Enter", target: input,
+    composedPath: () => [input, form]
+  });
+  assert.equal(tab.userNavigationPendingKind, "enter");
+  assert.equal(NavigationUi.recordTabHistory(tab, second, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, first, second]);
+
+  listeners.get("click")({
+    isTrusted: true, target: button,
+    composedPath: () => [button, form]
+  });
+  listeners.get("submit")({
+    isTrusted: true, target: form, submitter: button,
+    composedPath: () => [form]
+  });
+  assert.equal(tab.userNavigationPendingKind, "submit");
+  assert.equal(NavigationUi.recordTabHistory(tab, third, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, first, second, third]);
+  assert.equal(tab.historyIndex, 3);
+});
+
+test("target blank links and window.open clear the original tab's pending gesture", () => {
+  const current = "https://example.com/current";
+  const background = "https://example.com/background-redirect";
+  const tab = { history: [startPageUrl, current], historyIndex: 1 };
+  const listeners = new Map();
+  const blankLink = {
+    tagName: "A",
+    getAttribute(name) {
+      if (name === "target") return "_blank";
+      if (name === "href") return "https://other.example/";
+      return null;
+    }
+  };
+  const button = { tagName: "BUTTON", getAttribute: name => name === "type" ? "button" : null };
+  const frameWindow = {
+    addEventListener(type, listener) { listeners.set(type, listener); },
+    open() { return "opened"; }
+  };
+  NavigationUi.installFrameInteractionListeners(frameWindow, tab);
+
+  listeners.get("pointerdown")({
+    isTrusted: true, button: 0, target: blankLink,
+    composedPath: () => [blankLink]
+  });
+  listeners.get("click")({
+    isTrusted: true, target: blankLink,
+    composedPath: () => [blankLink]
+  });
+  assert.equal(tab.userNavigationPending, false);
+
+  listeners.get("click")({
+    isTrusted: true, target: button, composedPath: () => [button]
+  });
+  assert.equal(tab.userNavigationPending, true);
+  assert.equal(frameWindow.open("https://other.example/"), "opened");
+  assert.equal(tab.userNavigationPending, false);
+
+  assert.equal(NavigationUi.recordFrameNavigation(tab, background), true);
+  assert.deepEqual(tab.history, [startPageUrl, background]);
+});
+
+test("forms targeting a new context clear source-tab navigation intent", () => {
+  const tab = { history: [startPageUrl, "https://example.com/form"], historyIndex: 1 };
+  const listeners = new Map();
+  const form = { tagName: "FORM", getAttribute: name => name === "target" ? "_blank" : null };
+  const input = { tagName: "INPUT", getAttribute: name => name === "type" ? "submit" : null };
+  const frameWindow = { addEventListener(type, listener) { listeners.set(type, listener); } };
+  NavigationUi.installFrameInteractionListeners(frameWindow, tab);
+
+  listeners.get("submit")({
+    isTrusted: true, target: form, submitter: input, composedPath: () => [form]
+  });
+  assert.equal(tab.userNavigationPending, false);
+});
+
+test("Back followed by a new clicked link truncates the old forward entry", () => {
+  const pageA = "https://example.com/a";
+  const pageB = "https://example.com/b";
+  const pageC = "https://example.com/c";
+  const tab = { history: [startPageUrl, pageA, pageB], historyIndex: 2 };
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, pageA);
+  NavigationUi.markTabUserInteraction(tab, { kind: "link" });
+  assert.equal(NavigationUi.recordFrameNavigation(tab, pageC), true);
+  assert.deepEqual(tab.history, [startPageUrl, pageA, pageC]);
+  assert.equal(tab.historyIndex, 2);
+});
+
+test("a clicked link to an existing forward URL creates a new visit and truncates that branch", () => {
+  const pageA = "https://example.com/a";
+  const pageB = "https://example.com/b";
+  const oldForward = "https://example.com/old-forward";
+  const tab = { history: [startPageUrl, pageA, pageB, oldForward], historyIndex: 1 };
+
+  NavigationUi.markTabUserInteraction(tab, { kind: "link" });
+  assert.equal(NavigationUi.syncTabHistory(tab, pageB), true);
+  assert.deepEqual(tab.history, [startPageUrl, pageA, pageB]);
+  assert.equal(tab.historyIndex, 2);
+  assert.equal(tab.userNavigationPending, false);
+});
+
+test("pushState followed by popstate updates index and address bar without duplicate entries", () => {
+  const home = "https://poki.com/";
+  const route = "https://poki.com/en/g/level-devil";
+  const tab = { id: 91, history: [startPageUrl, home], historyIndex: 1 };
+  const addressBar = { value: route };
+  const dispatch = url => NavigationUi.recordTabHistory(
+    tab, url, tab.historyMutationMode || "push"
+  );
+  const history = {
+    pushState(_state, _title, url) { dispatch(url); },
+    replaceState(_state, _title, url) { dispatch(url); }
+  };
+
+  NavigationUi.installHistoryMutationTracking(history, tab);
+  history.pushState(null, "", route);
+  assert.deepEqual(tab.history, [startPageUrl, home, route]);
+  assert.equal(tab.historyIndex, 2);
+
+  assert.equal(NavigationUi.syncTabHistory(tab, home), true);
+  NavigationUi.syncTabUrl(tab, tab.url, tab.id, addressBar, {});
+  assert.deepEqual(tab.history, [startPageUrl, home, route]);
+  assert.equal(tab.historyIndex, 1);
+  assert.equal(addressBar.value, home);
+
+  assert.equal(NavigationUi.syncTabHistory(tab, route), true);
+  NavigationUi.syncTabUrl(tab, tab.url, tab.id, addressBar, {});
+  assert.deepEqual(tab.history, [startPageUrl, home, route]);
+  assert.equal(tab.historyIndex, 2);
+  assert.equal(addressBar.value, route);
+});
+
 test("automatic location changes replace the current entry without an interaction", () => {
   const tab = {
     history: [startPageUrl, "https://example.com/start"],
@@ -335,7 +529,7 @@ test("automatic redirects after clicking Images replace only the newly pushed Im
   const tab = { history: ["data:"], historyIndex: 0 };
 
   NavigationUi.recordUserNavigation(tab, searchUrl);
-  NavigationUi.markTabUserInteraction(tab);
+  NavigationUi.markTabUserInteraction(tab, { kind: "link" });
   assert.equal(NavigationUi.recordFrameNavigation(tab, imagesUrl), true);
   assert.deepEqual(tab.history, ["data:", searchUrl, imagesUrl]);
   assert.equal(tab.historyIndex, 2);
@@ -350,7 +544,7 @@ test("a user-initiated location change pushes once and subsequent redirects repl
     history: [startPageUrl, "https://example.com/current"],
     historyIndex: 1
   };
-  NavigationUi.markTabUserInteraction(tab);
+  NavigationUi.markTabUserInteraction(tab, { kind: "link" });
   assert.equal(NavigationUi.recordFrameNavigation(tab, "https://example.com/next"), true);
   assert.deepEqual(tab.history, [
     startPageUrl,
@@ -470,20 +664,43 @@ test("a clicked same-path query navigation is preserved as a real user navigatio
   const next = "https://example.com/search?q=two";
   const tab = { history: [startPageUrl, base], historyIndex: 1 };
 
-  NavigationUi.markTabUserInteraction(tab);
+  NavigationUi.markTabUserInteraction(tab, { kind: "link" });
   assert.equal(NavigationUi.recordFrameNavigation(tab, next), true);
   assert.deepEqual(tab.history, [startPageUrl, base, next]);
 });
 
-test("hash navigation pushes only after a user interaction", () => {
+test("clicked same-document anchor links push and Back returns to the page top", () => {
   const base = "https://example.com/articles";
   const hash = "https://example.com/articles#section";
   const tab = { history: [startPageUrl, base], historyIndex: 1 };
+  const listeners = new Map();
+  const anchor = {
+    tagName: "A",
+    getAttribute(name) {
+      if (name === "href") return "#section";
+      return null;
+    }
+  };
+  const frameWindow = {
+    location: { href: base },
+    addEventListener(type, listener, options) {
+      listeners.set(type, { listener, options });
+    }
+  };
 
-  assert.equal(NavigationUi.recordFrameNavigation(tab, hash), false);
-  NavigationUi.markTabUserInteraction(tab);
+  NavigationUi.installFrameInteractionListeners(frameWindow, tab);
+  listeners.get("click")({
+    isTrusted: true,
+    target: anchor,
+    composedPath: () => [anchor]
+  });
+  assert.equal(tab.userNavigationPendingKind, "anchor");
   assert.equal(NavigationUi.recordFrameNavigation(tab, hash), true);
   assert.deepEqual(tab.history, [startPageUrl, base, hash]);
+  const back = NavigationUi.moveTabHistory(tab, "back");
+  assert.equal(back.url, base);
+  const forward = NavigationUi.moveTabHistory(tab, "forward");
+  assert.equal(forward.url, hash);
 });
 
 test("History wrappers distinguish pushState from replaceState", () => {

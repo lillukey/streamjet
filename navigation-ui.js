@@ -6,6 +6,13 @@
   "use strict";
 
   const START_PAGE_HISTORY_ENTRY = "data:";
+  const USER_NAVIGATION_INTENT_TTL_MS = 3000;
+  const NAVIGATION_INTENT_KINDS = new Set([
+    "anchor", "link", "control", "enter", "submit"
+  ]);
+  const REPLACE_TO_PUSH_INTENT_KINDS = new Set([
+    "control", "enter", "submit"
+  ]);
 
   function submitAddressBar(addressBar, navigate) {
     if (!addressBar || typeof navigate !== "function") return false;
@@ -97,37 +104,100 @@
       left.pathname === right.pathname);
   }
 
+  function clearTabUserNavigation(tab) {
+    if (!tab) return false;
+    if (tab.userNavigationPendingTimer != null) {
+      clearTimeout(tab.userNavigationPendingTimer);
+    }
+    tab.userNavigationPendingToken = (tab.userNavigationPendingToken || 0) + 1;
+    tab.userNavigationPendingTimer = null;
+    tab.userNavigationPending = false;
+    tab.userNavigationPendingUntil = 0;
+    tab.userNavigationPendingKind = null;
+    return true;
+  }
+
+  function isUserNavigationPending(tab, now = Date.now()) {
+    if (!tab?.userNavigationPending) return false;
+    if (!Number.isFinite(tab.userNavigationPendingUntil) ||
+        tab.userNavigationPendingUntil <= now) {
+      clearTabUserNavigation(tab);
+      return false;
+    }
+    return true;
+  }
+
+  function hasActionableNavigationIntent(tab, now = Date.now()) {
+    return isUserNavigationPending(tab, now) &&
+      NAVIGATION_INTENT_KINDS.has(tab.userNavigationPendingKind);
+  }
+
+  function differsOnlyByHash(first, second) {
+    const left = parseHttpUrl(first);
+    const right = parseHttpUrl(second);
+    return Boolean(left && right &&
+      left.origin === right.origin &&
+      left.pathname === right.pathname &&
+      left.search === right.search &&
+      left.hash !== right.hash);
+  }
+
   function recordUserNavigation(tab, candidateUrl) {
     if (!tab) return false;
-    tab.userNavigationPending = false;
+    clearTabUserNavigation(tab);
     return recordTabHistory(tab, candidateUrl, "push");
   }
 
-  function recordFrameNavigation(tab, candidateUrl) {
+  function recordFrameNavigation(tab, candidateUrl, now = Date.now()) {
     if (!tab) return false;
     const destination = parseHttpUrl(candidateUrl);
     if (!destination) return false;
 
     const current = initializeTabHistory(tab)[tab.historyIndex];
     const url = destination.href;
+    const pending = isUserNavigationPending(tab, now);
+    const kind = pending ? tab.userNavigationPendingKind : null;
 
-    // Scramjet can report the old URL while a clicked link is still
-    // navigating. That duplicate must not consume the pending gesture.
+    // Duplicate callbacks and incidental fragment changes must not consume
+    // an unrelated gesture while a real destination is still pending.
     if (current === url) return false;
+    if (pending && differsOnlyByHash(current, url) && kind !== "anchor") {
+      return false;
+    }
 
-    // The first real destination after trusted frame input pushes. Every
-    // subsequent location change is an automatic redirect and replaces it.
-    const mode = tab.userNavigationPending ? "push" : "replace";
-    return recordTabHistory(tab, url, mode);
+    // Only navigation-capable gestures create a new entry. Blank-area clicks
+    // and ordinary pointer activity still allow redirects to replace the slot.
+    const mode = hasActionableNavigationIntent(tab, now) ? "push" : "replace";
+    return recordTabHistory(tab, url, mode, now);
   }
 
-  function markTabUserInteraction(tab) {
+  function markTabUserInteraction(tab, options = {}) {
     if (!tab) return false;
+    const now = Number.isFinite(options.now) ? options.now : Date.now();
+    if (tab.userNavigationPendingTimer != null) {
+      clearTimeout(tab.userNavigationPendingTimer);
+    }
+
+    tab.userNavigationPendingToken = (tab.userNavigationPendingToken || 0) + 1;
+    const token = tab.userNavigationPendingToken;
     tab.userNavigationPending = true;
+    tab.userNavigationPendingAt = now;
+    tab.userNavigationPendingUntil = now + USER_NAVIGATION_INTENT_TTL_MS;
+    tab.userNavigationPendingKind = options.kind || "interaction";
+
+    tab.userNavigationPendingTimer = setTimeout(() => {
+      if (tab.userNavigationPendingToken !== token) return;
+      tab.userNavigationPendingTimer = null;
+      tab.userNavigationPending = false;
+      tab.userNavigationPendingUntil = 0;
+      tab.userNavigationPendingKind = null;
+    }, USER_NAVIGATION_INTENT_TTL_MS);
+    // Keep Node's test process from waiting on a browser-only cleanup timer.
+    tab.userNavigationPendingTimer?.unref?.();
     return true;
   }
 
-  function recordTabHistory(tab, candidateUrl, mode = "push") {
+  function recordTabHistory(tab, candidateUrl, mode = "push", now = Date.now()) {
     if (!tab || (mode !== "push" && mode !== "replace")) return false;
     const destination = parseHttpUrl(candidateUrl);
     if (!destination) return false;
@@ -135,6 +205,11 @@
     const url = destination.href;
     const history = initializeTabHistory(tab);
     const current = history[tab.historyIndex];
+    const pending = isUserNavigationPending(tab, now);
+    const kind = pending ? tab.userNavigationPendingKind : null;
+    const promoteReplaceToPush = mode === "replace" &&
+      pending && REPLACE_TO_PUSH_INTENT_KINDS.has(kind);
+    const effectiveMode = promoteReplaceToPush ? "push" : mode;
 
     if (current === url) {
       // A duplicate URL callback is not a completed user navigation.
@@ -142,11 +217,11 @@
       return true;
     }
 
-    // Same-origin, same-path replaceState calls are typically tracking or
-    // telemetry query updates, not navigable route changes.
-    if (mode === "replace" && hasSameOriginAndPath(current, url)) return false;
+    // Same-origin, same-path replaceState calls remain telemetry unless they
+    // follow a real Enter, submit, or button-control navigation.
+    if (effectiveMode === "replace" && hasSameOriginAndPath(current, url)) return false;
 
-    if (mode === "push") {
+    if (effectiveMode === "push") {
       history.splice(tab.historyIndex + 1);
       history.push(url);
       tab.historyIndex = history.length - 1;
@@ -156,31 +231,37 @@
       history[tab.historyIndex] = url;
     }
 
-    // Consume the gesture only after a genuinely new destination was stored.
-    tab.userNavigationPending = false;
-
+    clearTabUserNavigation(tab);
     return applyTabHistoryEntry(tab, url);
   }
 
-  function syncTabHistory(tab, candidateUrl) {
+  function syncTabHistory(tab, candidateUrl, now = Date.now()) {
     if (!tab) return false;
     const destination = parseHttpUrl(candidateUrl);
     if (!destination) return false;
 
     const url = destination.href;
     const history = initializeTabHistory(tab);
+
+    // A fresh user navigation to a URL already present in the stack is still
+    // a new visit: push it and discard the old forward branch, not pop to it.
+    if (hasActionableNavigationIntent(tab, now) &&
+        history[tab.historyIndex] !== url) {
+      return recordFrameNavigation(tab, url, now);
+    }
+
     const existingIndex = history.lastIndexOf(url);
     if (existingIndex !== -1) {
       // The current URL can be re-reported immediately after a click. Do not
       // consume that click unless this sync actually traversed to another slot.
-      if (existingIndex !== tab.historyIndex) tab.userNavigationPending = false;
+      if (existingIndex !== tab.historyIndex) clearTabUserNavigation(tab);
       tab.historyIndex = existingIndex;
       return applyTabHistoryEntry(tab, url);
     }
 
     // A sync callback can be the first observable report of a clicked
     // destination. Route it through the same one-shot push decision.
-    if (tab.userNavigationPending) return recordFrameNavigation(tab, url);
+    if (isUserNavigationPending(tab, now)) return recordFrameNavigation(tab, url, now);
 
     // Initial sync and popstate are reconciliation signals, not a request to
     // add a step. Unknown URLs replace the selected entry.
@@ -199,7 +280,7 @@
     const url = history[nextIndex];
     if (!applyTabHistoryEntry(tab, url)) return null;
     tab.historyIndex = nextIndex;
-    tab.userNavigationPending = false;
+    clearTabUserNavigation(tab);
 
     return {
       url,
@@ -265,24 +346,160 @@
   const trackedHistoryObjects = new WeakSet();
   const trackedFrameWindows = new WeakSet();
 
+  function getEventPath(event) {
+    try {
+      const path = event?.composedPath?.();
+      if (Array.isArray(path) && path.length) return path;
+    } catch {}
+    const path = [];
+    const seen = new Set();
+    let node = event?.target || null;
+    while (node && !seen.has(node)) {
+      path.push(node);
+      seen.add(node);
+      node = node.parentNode || node.host || null;
+    }
+    return path;
+  }
+
+  function firstEventElement(path, tags) {
+    return path.find(node => {
+      const tag = String(node?.tagName || "").toLowerCase();
+      return tag && tags.includes(tag);
+    }) || null;
+  }
+
+  function eventAttribute(element, name) {
+    try {
+      const value = element?.getAttribute?.(name);
+      if (value != null) return value;
+    } catch {}
+    return element?.[name] ?? null;
+  }
+
+  function hasEventAttribute(element, name) {
+    if (!element) return false;
+    try {
+      if (typeof element.hasAttribute === "function") return element.hasAttribute(name);
+      if (typeof element.getAttribute === "function") return element.getAttribute(name) != null;
+    } catch {}
+    return Boolean(element[name]);
+  }
+
+  function getEffectiveTarget(element, frameWindow, override) {
+    const explicit = override || eventAttribute(element, "target");
+    if (explicit) return String(explicit).trim().toLowerCase();
+    try {
+      return String(frameWindow?.document?.querySelector?.("base[target]")?.target || "")
+        .trim().toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+
+  function getEventNavigationElements(event) {
+    const path = getEventPath(event);
+    return {
+      path,
+      anchor: firstEventElement(path, ["a", "area"]),
+      form: firstEventElement(path, ["form"]),
+      control: path.find(node => {
+        const tag = String(node?.tagName || "").toLowerCase();
+        const type = String(eventAttribute(node, "type") || "").toLowerCase();
+        const role = String(eventAttribute(node, "role") || "").toLowerCase();
+        return tag === "button" ||
+          (tag === "input" && ["submit", "image", "button"].includes(type)) ||
+          role === "button";
+      }) || null
+    };
+  }
+
+  function opensAnotherContext(event, frameWindow, elements = getEventNavigationElements(event)) {
+    const { anchor, form, control } = elements;
+    if (anchor && hasEventAttribute(anchor, "download")) return true;
+
+    const submitter = event?.submitter || control;
+    const formTarget = (form || submitter)
+      ? getEffectiveTarget(form, frameWindow, eventAttribute(submitter, "formtarget"))
+      : "";
+    const anchorTarget = anchor ? getEffectiveTarget(anchor, frameWindow) : "";
+    return [formTarget, anchorTarget].some(target => target && target !== "_self");
+  }
+
+  function isSameDocumentAnchor(anchor, frameWindow) {
+    const href = eventAttribute(anchor, "href");
+    if (!href) return false;
+    try {
+      const current = parseHttpUrl(frameWindow?.location?.href);
+      const destination = current && new URL(String(href), current.href);
+      return Boolean(current && destination &&
+        destination.origin === current.origin &&
+        destination.pathname === current.pathname &&
+        destination.search === current.search &&
+        destination.hash !== current.hash);
+    } catch {
+      return false;
+    }
+  }
+
+  function getGestureKind(event, eventType, frameWindow, elements) {
+    const { anchor, control } = elements;
+    if (anchor) return isSameDocumentAnchor(anchor, frameWindow) ? "anchor" : "link";
+    if (eventType === "submit") return "submit";
+    if (control) return "control";
+    if (eventType === "keydown" && event?.key === "Enter") return "enter";
+    return "interaction";
+  }
+
   function installFrameInteractionListeners(frameWindow, tab) {
     if (!frameWindow || typeof frameWindow.addEventListener !== "function" || !tab) {
       return false;
     }
     if (trackedFrameWindows.has(frameWindow)) return true;
 
-    const noteInteraction = event => {
+    const noteInteraction = (event, eventType) => {
       if (event?.isTrusted === false) return;
-      markTabUserInteraction(tab);
+      const elements = getEventNavigationElements(event);
+
+      if (eventType === "auxclick" ||
+          (eventType === "pointerdown" && event.button != null && event.button !== 0) ||
+          opensAnotherContext(event, frameWindow, elements)) {
+        clearTabUserNavigation(tab);
+        return;
+      }
+
+      if (eventType === "keydown") {
+        const isEnter = event.key === "Enter";
+        const isSpaceActivation = (event.key === " " || event.key === "Spacebar") &&
+          Boolean(elements.control || elements.anchor);
+        if (!isEnter && !isSpaceActivation) return;
+      }
+
+      const kind = getGestureKind(event, eventType, frameWindow, elements);
+      markTabUserInteraction(tab, { kind });
     };
 
     try {
-      for (const type of ["pointerdown", "keydown", "click"]) {
-        frameWindow.addEventListener(type, noteInteraction, {
+      for (const type of ["pointerdown", "keydown", "click", "submit", "auxclick"]) {
+        frameWindow.addEventListener(type, event => noteInteraction(event, type), {
           capture: true,
           passive: true
         });
       }
+
+      // A script-opened context does not navigate this tab. Clear its pending
+      // intent immediately; expiry remains a fallback if Window.open is locked.
+      const originalOpen = frameWindow.open;
+      if (typeof originalOpen === "function") {
+        const wrappedOpen = function (...args) {
+          clearTabUserNavigation(tab);
+          return Reflect.apply(originalOpen, this, args);
+        };
+        try {
+          frameWindow.open = wrappedOpen;
+        } catch {}
+      }
+
       trackedFrameWindows.add(frameWindow);
       return true;
     } catch {
@@ -358,6 +575,9 @@
     installFrameInteractionListeners,
     installHistoryMutationTracking,
     markTabUserInteraction,
+    clearTabUserNavigation,
+    isUserNavigationPending,
+    USER_NAVIGATION_INTENT_TTL_MS,
     moveTabHistory,
     parseHttpUrl,
     recordFrameNavigation,
