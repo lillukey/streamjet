@@ -1230,6 +1230,17 @@ function createTab(makeActive = true) {
                         updateTabUrlFromFrame(tab, url || context.client.url.href, action);
                     };
 
+                    // Treat real input inside the proxied page as the end of an
+                    // automatic redirect chain. This allows subsequent clicked
+                    // links, forms, and keyboard-driven navigation to push entries.
+                    const noteInteraction = event => {
+                        if (event?.isTrusted === false) return;
+                        window.StreamJetNavigationUi?.markTabUserInteraction(tab);
+                    };
+                    for (const type of ["pointerdown", "touchstart", "keydown", "click", "submit"]) {
+                        context.window.addEventListener(type, noteInteraction, true);
+                    }
+
                     notify(context.client.url.href, "sync");
                     this.tap(context.client.hooks.lifecycle.navigate, (hookContext, props) => {
                         // Scramjet emits lifecycle.navigate for location, History
@@ -1328,17 +1339,14 @@ function createTab(makeActive = true) {
 
         if (!tab.localStartPage && tab.url) {
             const navigationUi = window.StreamJetNavigationUi;
-            const initialNavigationPending = navigationUi?.isInitialNavigationPending?.(tab) ||
+            const redirectReplaceActive = navigationUi?.isInitialNavigationPending?.(tab) ||
                 tab.awaitingInitialLoad || Boolean(tab.pendingNavigationUrl);
-            navigationUi?.recordTabHistory(tab, tab.url, initialNavigationPending ? "replace" : "push");
+            navigationUi?.recordTabHistory(tab, tab.url, redirectReplaceActive ? "replace" : "push");
 
-            // A load event marks the end of the initial document navigation.
-            // Clear the marker only after its final (possibly redirected) URL
-            // has been applied to the current history slot.
-            if (initialNavigationPending) {
-                tab.awaitingInitialLoad = false;
-                tab.pendingNavigationUrl = null;
-            }
+            // A load ends the initial-load phase, not the redirect-chain window.
+            // Later automatic redirect load/urlchange events still replace the
+            // same slot until user input or the short redirect window expires.
+            navigationUi?.completeTabInitialLoad?.(tab);
         }
         updateTabsUI();
         updateAddressBar();
@@ -1518,8 +1526,9 @@ function navigateTabHistory(direction) {
         }
     } catch (error) {
         tab.loading = false;
-        tab.awaitingInitialLoad = false;
-        tab.pendingNavigationUrl = null;
+        window.StreamJetNavigationUi?.completeTabInitialLoad(tab);
+        tab.redirectReplaceUntil = 0;
+        tab.userInteracted = true;
         clearTimeout(tab.navigationTimeout);
         const panel = document.getElementById("error");
         const message = document.getElementById("error-message");
@@ -1596,11 +1605,7 @@ function handleSubmit(url) {
     // this frame is navigating to a remote destination through Scramjet.
     tab.localStartPage = false;
     tab.isNewTab = false;
-    window.StreamJetNavigationUi?.recordTabHistory(tab, input, "push");
-    // The requested URL has already been pushed as this navigation's entry.
-    // Keep the marker active until iframe load so server redirects replace it.
-    tab.awaitingInitialLoad = true;
-    tab.pendingNavigationUrl = input;
+    window.StreamJetNavigationUi?.recordUserNavigation(tab, input);
 
     // Reflect the normalized destination immediately; waiting for urlchange
     // leaves the raw search text in the address bar while a request is pending.
@@ -1632,8 +1637,9 @@ function handleSubmit(url) {
         console.info("[StreamJet navigation] Scramjet frame URL:", tab.frame.frame.src);
     } catch (error) {
         tab.loading = false;
-        tab.awaitingInitialLoad = false;
-        tab.pendingNavigationUrl = null;
+        window.StreamJetNavigationUi?.completeTabInitialLoad(tab);
+        tab.redirectReplaceUntil = 0;
+        tab.userInteracted = true;
         clearTimeout(tab.navigationTimeout);
         showIframeLoading(false);
         const panel = document.getElementById("error");

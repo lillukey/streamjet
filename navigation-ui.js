@@ -78,11 +78,60 @@
     return true;
   }
 
-  function isInitialNavigationPending(tab) {
-    return Boolean(tab && (tab.awaitingInitialLoad || tab.pendingNavigationUrl));
+  const REDIRECT_REPLACE_WINDOW_MS = 2000;
+
+  function isInitialNavigationPending(tab, now = Date.now()) {
+    if (!tab) return false;
+    if (tab.awaitingInitialLoad || tab.pendingNavigationUrl) return true;
+    return !tab.userInteracted &&
+      Number.isFinite(tab.redirectReplaceUntil) &&
+      tab.redirectReplaceUntil > now;
   }
 
-  function recordTabHistory(tab, candidateUrl, mode = "push") {
+  function beginTabNavigation(tab, candidateUrl, now = Date.now()) {
+    if (!tab) return false;
+    tab.lastUserNavigationAt = now;
+    tab.userInteracted = false;
+    tab.redirectReplaceUntil = now + REDIRECT_REPLACE_WINDOW_MS;
+    tab.awaitingInitialLoad = true;
+    tab.pendingNavigationUrl = candidateUrl == null ? null : String(candidateUrl);
+    return true;
+  }
+
+  function recordUserNavigation(tab, candidateUrl, now = Date.now()) {
+    if (!tab) return false;
+
+    // An explicit user navigation starts a new history entry even when the
+    // previous page is still inside its automatic-redirect replacement window.
+    tab.awaitingInitialLoad = false;
+    tab.pendingNavigationUrl = null;
+    tab.redirectReplaceUntil = 0;
+    tab.userInteracted = true;
+
+    if (!recordTabHistory(tab, candidateUrl, "push", now)) return false;
+    return beginTabNavigation(tab, candidateUrl, now);
+  }
+
+  function markTabUserInteraction(tab, now = Date.now()) {
+    if (!tab) return false;
+    tab.lastUserInteractionAt = now;
+    tab.userInteracted = true;
+    tab.redirectReplaceUntil = 0;
+    tab.awaitingInitialLoad = false;
+    tab.pendingNavigationUrl = null;
+    return true;
+  }
+
+  function completeTabInitialLoad(tab) {
+    if (!tab) return false;
+    // End the first-load phase, but deliberately retain redirectReplaceUntil.
+    // A redirect chain can continue through multiple load events without input.
+    tab.awaitingInitialLoad = false;
+    tab.pendingNavigationUrl = null;
+    return true;
+  }
+
+  function recordTabHistory(tab, candidateUrl, mode = "push", now = Date.now()) {
     if (!tab) return false;
     let destination;
     try {
@@ -102,7 +151,7 @@
 
     // While a full document navigation is still settling, redirects belong
     // to the same user navigation and must replace its current slot.
-    const effectiveMode = isInitialNavigationPending(tab) ? "replace" : mode;
+    const effectiveMode = isInitialNavigationPending(tab, now) ? "replace" : mode;
     if (effectiveMode === "replace") {
       history[tab.historyIndex] = url;
     } else {
@@ -113,7 +162,7 @@
     return applyTabHistoryEntry(tab, url);
   }
 
-  function syncTabHistory(tab, candidateUrl) {
+  function syncTabHistory(tab, candidateUrl, now = Date.now()) {
     if (!tab) return false;
     let destination;
     try {
@@ -127,8 +176,8 @@
     // A navigation traversal or first document load owns the selected slot.
     // Even a sync/popstate callback must not jump to an older duplicate entry
     // or append a redirect while that navigation is still loading.
-    if (isInitialNavigationPending(tab)) {
-      return recordTabHistory(tab, url, "replace");
+    if (isInitialNavigationPending(tab, now)) {
+      return recordTabHistory(tab, url, "replace", now);
     }
 
     const history = initializeTabHistory(tab);
@@ -137,10 +186,10 @@
       tab.historyIndex = existingIndex;
       return applyTabHistoryEntry(tab, url);
     }
-    return recordTabHistory(tab, url, "push");
+    return recordTabHistory(tab, url, "push", now);
   }
 
-  function moveTabHistory(tab, direction) {
+  function moveTabHistory(tab, direction, now = Date.now()) {
     if (!tab) return null;
     const history = initializeTabHistory(tab);
     const offset = direction === "back" ? -1 : direction === "forward" ? 1 : 0;
@@ -153,11 +202,17 @@
     const url = history[nextIndex];
     if (!applyTabHistoryEntry(tab, url)) return null;
 
-    // Back/Forward starts a new document navigation for remote entries. Any
-    // immediate server redirect must replace this selected history slot.
+    // Back/Forward is a user navigation. Keep redirects for the selected
+    // remote entry in replace mode across multiple intermediate load events.
     const isStartPage = isStartPageHistoryEntry(url);
-    tab.awaitingInitialLoad = !isStartPage;
-    tab.pendingNavigationUrl = isStartPage ? null : url;
+    if (isStartPage) {
+      tab.awaitingInitialLoad = false;
+      tab.pendingNavigationUrl = null;
+      tab.redirectReplaceUntil = 0;
+      tab.userInteracted = false;
+    } else {
+      beginTabNavigation(tab, url, now);
+    }
 
     return {
       url,
@@ -253,6 +308,10 @@
     getTabHistoryState,
     initializeTabHistory,
     isInitialNavigationPending,
+    beginTabNavigation,
+    completeTabInitialLoad,
+    markTabUserInteraction,
+    recordUserNavigation,
     moveTabHistory,
     recordTabHistory,
     setStartPageHistoryEntry,

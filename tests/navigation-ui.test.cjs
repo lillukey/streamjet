@@ -319,3 +319,75 @@ test("redirects during Back/Forward traversal replace the traversed history slot
   assert.deepEqual(tab.history, [startPageUrl, redirectedFirstUrl, "https://example.com/second-final"]);
   assert.equal(tab.historyIndex, 2);
 });
+
+
+test("multi-hop automatic redirects keep replacing the same New Tab history entry across load events", () => {
+  const startPageUrl = "data:text/html;base64,PGh0bWw+PC9odG1sPg==";
+  const siteA = "https://www.google.com/search?q=hi";
+  const siteB = "https://www.google.com/sorry/index?continue=search";
+  const siteC = "https://www.google.com/sorry/final";
+  const tab = {
+    id: 10,
+    title: "New Tab",
+    url: "",
+    localStartPage: true,
+    history: [startPageUrl],
+    historyIndex: 0,
+    awaitingInitialLoad: false,
+    pendingNavigationUrl: null
+  };
+
+  // A is explicitly submitted by the user and becomes one new history entry.
+  assert.equal(NavigationUi.recordUserNavigation(tab, siteA, 1_000), true);
+  assert.deepEqual(tab.history, [startPageUrl, siteA]);
+  assert.equal(tab.historyIndex, 1);
+  assert.equal(tab.lastUserNavigationAt, 1_000);
+  assert.equal(NavigationUi.isInitialNavigationPending(tab, 1_001), true);
+
+  // Intermediate load for A completes, but the automatic redirect window stays
+  // active because there has been no input inside the page.
+  assert.equal(NavigationUi.completeTabInitialLoad(tab), true);
+  assert.equal(tab.awaitingInitialLoad, false);
+  assert.equal(tab.pendingNavigationUrl, null);
+  assert.equal(NavigationUi.isInitialNavigationPending(tab, 1_200), true);
+
+  // A -> B -> C happens automatically. Each urlchange/load replaces slot 1.
+  assert.equal(NavigationUi.recordTabHistory(tab, siteB, "push", 1_300), true);
+  assert.deepEqual(tab.history, [startPageUrl, siteB]);
+  assert.equal(NavigationUi.completeTabInitialLoad(tab), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, siteC, "push", 1_600), true);
+  assert.deepEqual(tab.history, [startPageUrl, siteC]);
+  assert.equal(tab.historyIndex, 1);
+
+  // Back from the final redirected entry goes directly to the local start page.
+  const back = NavigationUi.moveTabHistory(tab, "back", 1_700);
+  assert.equal(back.isStartPage, true);
+  assert.equal(back.url, startPageUrl);
+  assert.equal(tab.historyIndex, 0);
+  assert.equal(tab.localStartPage, true);
+  assert.equal(tab.isNewTab, true);
+  assert.equal(tab.url, "");
+  assert.equal(tab.title, "New Tab");
+  assert.deepEqual(tab.history, [startPageUrl, siteC]);
+});
+
+test("a real interaction ends redirect replacement so later navigation gets a new entry", () => {
+  const startPageUrl = "data:text/html;base64,PGh0bWw+PC9odG1sPg==";
+  const siteA = "https://example.com/start";
+  const siteB = "https://example.com/after-click";
+  const tab = {
+    id: 11,
+    history: [startPageUrl],
+    historyIndex: 0,
+    awaitingInitialLoad: false,
+    pendingNavigationUrl: null
+  };
+
+  assert.equal(NavigationUi.recordUserNavigation(tab, siteA, 2_000), true);
+  NavigationUi.completeTabInitialLoad(tab);
+  assert.equal(NavigationUi.markTabUserInteraction(tab, 2_100), true);
+  assert.equal(NavigationUi.isInitialNavigationPending(tab, 2_101), false);
+  assert.equal(NavigationUi.recordTabHistory(tab, siteB, "push", 2_200), true);
+  assert.deepEqual(tab.history, [startPageUrl, siteA, siteB]);
+  assert.equal(tab.historyIndex, 2);
+});
