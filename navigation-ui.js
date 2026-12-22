@@ -186,6 +186,20 @@
     return true;
   }
 
+  function shouldIgnoreFrameUrlUpdate(tab, candidateUrl) {
+    if (!tab?.localStartPage || candidateUrl == null) return false;
+
+    // A Scramjet lifecycle callback from the page being left can arrive after
+    // Back has selected the opaque local start page. Do not let that stale
+    // remote URL move the explicit tab history index away from the data: entry.
+    try {
+      const destination = new URL(String(candidateUrl));
+      return destination.protocol === "http:" || destination.protocol === "https:";
+    } catch {
+      return false;
+    }
+  }
+
   function syncTabUrl(tab, candidateUrl, activeTabId, addressBar, activeElement) {
     if (!tab || candidateUrl == null) return false;
 
@@ -223,6 +237,7 @@
     setStartPageHistoryEntry,
     submitAddressBar,
     syncTabHistory,
+    shouldIgnoreFrameUrlUpdate,
     syncTabUrl
   };
 });

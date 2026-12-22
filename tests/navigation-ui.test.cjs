@@ -184,3 +184,57 @@ test("new tab history starts with an explicit data: entry and truncates forward 
   assert.deepEqual(tab.history, ["data:", "https://example.com/one", "https://example.com/three"]);
   assert.equal(tab.historyIndex, 2);
 });
+
+test("New Tab -> search hi -> Back ignores late Scramjet URL feedback -> Forward restores hi", () => {
+  const startPageUrl = "data:text/html;base64,PGh0bWw+PC9odG1sPg==";
+  const searchUrl = "https://www.google.com/search?q=hi";
+  const tab = {
+    id: 7,
+    title: "New Tab",
+    url: "",
+    localStartPage: true,
+    isNewTab: true,
+    history: [startPageUrl],
+    historyIndex: 0
+  };
+
+  // First navigation records exactly one remote entry after the start page.
+  assert.equal(NavigationUi.recordTabHistory(tab, searchUrl, "push"), true);
+  assert.deepEqual(tab.history, [startPageUrl, searchUrl]);
+  assert.equal(tab.historyIndex, 1);
+
+  // Back restores the local start page and its index.
+  const back = NavigationUi.moveTabHistory(tab, "back");
+  assert.equal(back.isStartPage, true);
+  assert.equal(tab.localStartPage, true);
+  assert.equal(tab.url, "");
+  assert.equal(tab.title, "New Tab");
+  assert.equal(tab.historyIndex, 0);
+
+  // A late urlchange from the old Scramjet page must not sync/re-record it.
+  const staleUrl = "https://www.google.com/search?q=hi";
+  assert.equal(NavigationUi.shouldIgnoreFrameUrlUpdate(tab, staleUrl), true);
+  if (!NavigationUi.shouldIgnoreFrameUrlUpdate(tab, staleUrl)) {
+    NavigationUi.syncTabHistory(tab, staleUrl);
+  }
+  // The data: iframe load path also remains local while this flag is set.
+  assert.equal(tab.localStartPage, true);
+  assert.deepEqual(tab.history, [startPageUrl, searchUrl]);
+  assert.equal(tab.historyIndex, 0);
+  assert.equal(NavigationUi.getTabHistoryState(tab).canGoForward, true);
+
+  // Forward selects the original search entry, not a duplicate created by
+  // the stale event, and normal remote URL callbacks are accepted again.
+  const forward = NavigationUi.moveTabHistory(tab, "forward");
+  assert.equal(forward.isStartPage, false);
+  assert.equal(forward.url, searchUrl);
+  assert.equal(tab.historyIndex, 1);
+  assert.equal(tab.localStartPage, false);
+  assert.equal(tab.url, searchUrl);
+  assert.equal(NavigationUi.shouldIgnoreFrameUrlUpdate(tab, searchUrl), false);
+  assert.equal(NavigationUi.syncTabHistory(tab, searchUrl), true);
+  assert.deepEqual(tab.history, [startPageUrl, searchUrl]);
+  assert.equal(tab.historyIndex, 1);
+  assert.equal(NavigationUi.getTabHistoryState(tab).canGoBack, true);
+  assert.equal(NavigationUi.getTabHistoryState(tab).canGoForward, false);
+});

@@ -1162,6 +1162,11 @@ function updateTabUrlFromFrame(tab, url, historyAction = "push") {
     const navigationUi = window.StreamJetNavigationUi;
     if (!navigationUi || !tab) return false;
 
+    // Ignore late Scramjet URL callbacks from the remote page being left.
+    // The start-page iframe is opaque (data:), so its explicit stack entry is
+    // authoritative until a new user navigation starts.
+    if (navigationUi.shouldIgnoreFrameUrlUpdate?.(tab, url)) return false;
+
     const addressBar = document.getElementById("address-bar");
     const activeElement = document.activeElement;
     let updated = false;
