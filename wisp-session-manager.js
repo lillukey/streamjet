@@ -88,11 +88,11 @@
         const closeResult = state.client?.session?.close?.();
         if (closeResult && typeof closeResult.then === "function") {
           closeResult.catch(error => {
-            console.warn("[StatSJ transport] Retired HTTPSession cleanup failed:", error);
+            console.warn("[StreamJet transport] Retired HTTPSession cleanup failed:", error);
           });
         }
       } catch (error) {
-        console.warn("[StatSJ transport] Retired HTTPSession cleanup failed:", error);
+        console.warn("[StreamJet transport] Retired HTTPSession cleanup failed:", error);
       }
     }
 
@@ -189,7 +189,7 @@
         // The old HTTPSession remains alive until all its response streams
         // have ended or been canceled.
         this.retireClient(previousClient);
-        console.warn("[StatSJ transport] Recreated Wisp session:", {
+        console.warn("[StreamJet transport] Recreated Wisp session:", {
           wisp: this.wispUrl,
           generation: this.generation,
           reason: String(reason || "transport failure")
@@ -234,7 +234,7 @@
         return response;
       } catch (error) {
         release();
-        console.warn("[StatSJ transport] Request failed:", {
+        console.warn("[StreamJet transport] Request failed:", {
           generation: this.generation,
           message: String(error?.message || error)
         });
@@ -243,7 +243,7 @@
             await this.rotate(error, currentClient);
           } catch (rotationError) {
             try { error.rotationError = rotationError; } catch {}
-            console.warn("[StatSJ transport] Wisp session rotation failed:", rotationError);
+            console.warn("[StreamJet transport] Wisp session rotation failed:", rotationError);
           }
         }
         throw error;
@@ -276,7 +276,7 @@
           terminal = true;
           if (isRotationClose(code, reason)) {
             void this.rotate("Wisp WebSocket close " + code + ": " + reason, currentClient)
-              .catch(error => console.warn("[StatSJ transport] Wisp close-triggered rotation failed:", error));
+              .catch(error => console.warn("[StreamJet transport] Wisp close-triggered rotation failed:", error));
           }
           onclose(code, reason);
         },
@@ -285,7 +285,7 @@
           terminal = true;
           if (opened || isSessionRotationError(error)) {
             void this.rotate(error || "Wisp WebSocket disconnected", currentClient)
-              .catch(rotationError => console.warn("[StatSJ transport] Wisp error-triggered rotation failed:", rotationError));
+              .catch(rotationError => console.warn("[StreamJet transport] Wisp error-triggered rotation failed:", rotationError));
           }
           onerror(error);
         }

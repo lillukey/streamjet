@@ -59,6 +59,8 @@ const ENABLED_AD_BLOCK_DOMAINS = new Set(BUILTIN_AD_BLOCK_DOMAINS);
 let remoteAdBlockDomains = new Set();
 let blockedRequestsCount = 0;
 
+// Compatibility identifiers for existing cached blocklists. Keep the CacheStorage request key
+// and X-StatSJ-Fetched-At response header stable across branding updates.
 const AD_BLOCKLIST_CACHE_NAME = "sw-adblock-cache";
 const AD_BLOCKLIST_CACHE_KEY =
   new URL("__staticsj_adblock_domains__", self.registration.scope).href;
@@ -178,12 +180,12 @@ async function loadCachedAdBlockList() {
       const domains = parseAdBlockDomainList(await cached.text());
       if (domains.size >= 25) {
         replaceRemoteAdBlockDomains(domains);
-        console.info("[StatSJ adblock] Loaded cached domains:", domains.size);
+        console.info("[StreamJet adblock] Loaded cached domains:", domains.size);
       } else {
         await cache.delete(AD_BLOCKLIST_CACHE_KEY);
       }
     } catch (error) {
-      console.warn("[StatSJ adblock] Could not load cached list:", error);
+      console.warn("[StreamJet adblock] Could not load cached list:", error);
     }
   })();
 
@@ -243,7 +245,7 @@ function refreshAdBlockListIfNeeded() {
     }));
 
     replaceRemoteAdBlockDomains(domains);
-    console.info("[StatSJ adblock] Refreshed remote domains:", domains.size);
+    console.info("[StreamJet adblock] Refreshed remote domains:", domains.size);
   })().finally(() => {
     adBlockRefreshPromise = null;
   });
@@ -333,6 +335,7 @@ function createAdBlockResponse(request) {
   });
 }
 
+// Stable service-worker message contract: older page/worker copies may overlap during upgrades.
 function getAdBlockStatsMessage() {
   return {
     type: "staticsj-adblock-stats",
@@ -439,7 +442,7 @@ async function routeWithScramjetRetry(event) {
 
       retries += 1;
       console.warn(
-        `[StatSJ retry] Transient navigation failure for ${retryTarget}; retrying request ${retries}/2.`
+        `[StreamJet retry] Transient navigation failure for ${retryTarget}; retrying request ${retries}/2.`
       );
 
       releaseRetrySlot = await scramjetRetrySemaphore.acquire();
@@ -473,10 +476,10 @@ self.addEventListener("fetch", (event) => {
   // does not hold up respondWith(), and the built-in list is already active.
   const cacheLoad = loadCachedAdBlockList();
   event.waitUntil(cacheLoad.catch(error => {
-    console.warn("[StatSJ adblock] Cache load failed:", error);
+    console.warn("[StreamJet adblock] Cache load failed:", error);
   }));
   event.waitUntil(cacheLoad.then(() => refreshAdBlockListIfNeeded()).catch(error => {
-    console.warn("[StatSJ adblock] Background list refresh failed:", error);
+    console.warn("[StreamJet adblock] Background list refresh failed:", error);
   }));
 
   const targetUrl = extractScramjetDestination(request.url);

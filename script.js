@@ -35,6 +35,7 @@ const SERVICE_WORKER_SCRIPT = "sw.js?v=20261220-wisp-session-rotation01";
 
 // Destination routing decisions survive transport recreation and page reloads.
 // Cache is hostname-based because the same host generally has the same relay reachability.
+// Persistent localStorage namespace: keep unchanged so saved per-host routes survive upgrades.
 const WISP_DESTINATION_CACHE_PREFIX = "staticsj:wisp-destination-route:v2:";
 const WISP_PRIMARY_ROUTE_CACHE_TTL = 10 * 60_000;
 const WISP_FALLBACK_ROUTE_CACHE_TTL = 2 * 60_000;
@@ -63,7 +64,7 @@ function getRememberedWispRoute(hostname) {
         }
         localStorage.removeItem(WISP_DESTINATION_CACHE_PREFIX + key);
     } catch (error) {
-        console.warn("[StatSJ preflight] Could not read destination route cache:", error);
+        console.warn("[StreamJet preflight] Could not read destination route cache:", error);
     }
     return null;
 }
@@ -80,7 +81,7 @@ function rememberWispRoute(hostname, route) {
     try {
         localStorage.setItem(WISP_DESTINATION_CACHE_PREFIX + key, JSON.stringify(entry));
     } catch (error) {
-        console.warn("[StatSJ preflight] Could not persist destination route cache:", error);
+        console.warn("[StreamJet preflight] Could not persist destination route cache:", error);
     }
 }
 
@@ -151,7 +152,7 @@ function getSavedWispUrl() {
         if (normalized !== saved) localStorage.setItem("proxServer", normalized);
         return normalized;
     } catch (error) {
-        console.warn("[StatSJ startup] Invalid saved Wisp URL; restoring Anura:", error);
+        console.warn("[StreamJet startup] Invalid saved Wisp URL; restoring Anura:", error);
         localStorage.setItem("proxServer", DEFAULT_WISP);
         localStorage.removeItem("wispManualSelection");
         return DEFAULT_WISP;
@@ -320,10 +321,10 @@ function startRenderWakeup() {
         try {
             const result = await pingWispServer(renderUrl, 65_000);
             if (result.success) {
-                console.info("[StatSJ Render] Primary relay is awake:", renderUrl,
+                console.info("[StreamJet Render] Primary relay is awake:", renderUrl,
                     result.latency + "ms");
             } else {
-                console.info("[StatSJ Render] Primary relay has not responded yet:", renderUrl);
+                console.info("[StreamJet Render] Primary relay has not responded yet:", renderUrl);
             }
         } finally {
             renderWakeupInProgress = false;
@@ -371,17 +372,17 @@ async function switchFromAnuraToRenderWisp(reason) {
         // so the browser interface is never held back by the backup probe.
         const backup = await pingWispServer(FASTWISP_WISP, 65000);
         if (!backup.success) {
-            console.warn("[StatSJ auto-switch] Anura is unavailable and Render Wisp did not pass its WebSocket check.", reason);
+            console.warn("[StreamJet auto-switch] Anura is unavailable and Render Wisp did not pass its WebSocket check.", reason);
             return false;
         }
         if (beganBeforeInitialConnection && initialWispHandshakeSucceeded) {
-            console.info("[StatSJ auto-switch] Keeping Anura because its real transport connected during the backup check.");
+            console.info("[StreamJet auto-switch] Keeping Anura because its real transport connected during the backup check.");
             return false;
         }
 
         localStorage.setItem("proxServer", FASTWISP_WISP);
         localStorage.removeItem("wispManualSelection");
-        console.warn("[StatSJ auto-switch] Anura unavailable; switching to standalone Render Wisp. No automatic failback.", reason);
+        console.warn("[StreamJet auto-switch] Anura unavailable; switching to standalone Render Wisp. No automatic failback.", reason);
         notify('warning', 'Switched to Render Wisp', 'Anura is unavailable. Using the separate Render Wisp server.');
         location.reload();
         return true;
@@ -405,13 +406,13 @@ async function initializeWithBestServer() {
 
     const primary = await pingWispServer(ANURA_WISP, 4000);
     if (primary.success) {
-        console.info("[StatSJ startup] Anura is available:", primary.latency + "ms");
+        console.info("[StreamJet startup] Anura is available:", primary.latency + "ms");
         return;
     }
 
-    console.warn("[StatSJ startup] Anura did not respond; checking Render Wisp in the background.");
+    console.warn("[StreamJet startup] Anura did not respond; checking Render Wisp in the background.");
     void switchFromAnuraToRenderWisp("Anura failed its startup WebSocket health check")
-        .catch(error => console.warn("[StatSJ auto-switch] Backup check failed:", error));
+        .catch(error => console.warn("[StreamJet auto-switch] Backup check failed:", error));
 }
 
 // Monitor only Anura while it is selected. Two consecutive failures avoid
@@ -437,7 +438,7 @@ function startAnuraHealthMonitor() {
         }
 
         consecutiveFailures++;
-        console.warn("[StatSJ auto-switch] Anura health check failed:", consecutiveFailures, "/ 2");
+        console.warn("[StreamJet auto-switch] Anura health check failed:", consecutiveFailures, "/ 2");
         if (consecutiveFailures >= 2) {
             await switchFromAnuraToRenderWisp("Anura failed two consecutive health checks");
         }
@@ -530,11 +531,11 @@ class WispFailoverTransport {
                 const FallbackClient = await loadFallbackTransportModule();
                 const client = createRotatingWispClient(FallbackClient, this.fallbackUrl);
                 await client.init();
-                console.info("[StatSJ failover] Backup transport ready:", this.fallbackUrl);
+                console.info("[StreamJet failover] Backup transport ready:", this.fallbackUrl);
                 return client;
             })().catch(error => {
                 this.fallbackPromise = null;
-                console.warn("[StatSJ failover] Could not initialize backup:", error);
+                console.warn("[StreamJet failover] Could not initialize backup:", error);
                 throw error;
             });
         }
@@ -558,11 +559,11 @@ class WispFailoverTransport {
             try {
                 const fallback = await this.getFallback();
                 const response = await fallback.request(remote, method, body, headers, signal);
-                console.info("[StatSJ routing] " + hostname + ": using briefly remembered Cloudflare route.");
+                console.info("[StreamJet routing] " + hostname + ": using briefly remembered Cloudflare route.");
                 return response;
             } catch (cachedFallbackError) {
                 if (signal?.aborted) throw cachedFallbackError;
-                console.warn("[StatSJ routing] " + hostname + ": cached Cloudflare route failed; retrying Render.",
+                console.warn("[StreamJet routing] " + hostname + ": cached Cloudflare route failed; retrying Render.",
                     cachedFallbackError);
                 forgetWispRoute(hostname);
             }
@@ -601,7 +602,7 @@ class WispFailoverTransport {
             const fallback = await this.getFallback();
             const response = await fallback.request(remote, method, body, headers, signal);
             if (hostname) rememberWispRoute(hostname, "fallback");
-            console.warn("[StatSJ failover] " + (hostname || remote) +
+            console.warn("[StreamJet failover] " + (hostname || remote) +
                 ": Render failed; Cloudflare succeeded.", primaryError);
             return response;
         } catch (fallbackError) {
@@ -643,7 +644,7 @@ class WispFailoverTransport {
                 previousPair?.[1](1011, "Primary Wisp failed; trying backup");
             } catch {}
 
-            console.warn("[StatSJ failover] Primary WebSocket failed; trying backup.", reason);
+            console.warn("[StreamJet failover] Primary WebSocket failed; trying backup.", reason);
             this.getFallback().then(fallback => {
                 if (!closed) startAttempt(fallback, true);
             }).catch(error => {
@@ -779,7 +780,7 @@ async function setupTransport(wispUrl) {
     const transport = await createWispTransport(wispUrl);
     sharedScramjet.setTransport(transport);
     await initializeWispTransport(transport);
-    console.info("[StatSJ transport] Libcurl transport configured:", wispUrl);
+    console.info("[StreamJet transport] Libcurl transport configured:", wispUrl);
 }
 
 async function getSharedScramjet(serviceWorker) {
@@ -803,7 +804,7 @@ async function getSharedScramjet(serviceWorker) {
 
         // A stale or malformed custom URL must never prevent the browser UI
         // from starting. Restore the known-good default and continue.
-        console.error("[StatSJ startup] Selected Wisp could not be configured; restoring Anura:", error);
+        console.error("[StreamJet startup] Selected Wisp could not be configured; restoring Anura:", error);
         localStorage.setItem("proxServer", DEFAULT_WISP);
         localStorage.removeItem("wispManualSelection");
         wispUrl = DEFAULT_WISP;
@@ -841,7 +842,7 @@ async function getSharedScramjet(serviceWorker) {
 
             sharedScramjet = candidate;
             sharedScramjetReady = true;
-            console.info("[StatSJ startup] Scramjet 2.x Controller and Wisp transport ready:", {
+            console.info("[StreamJet startup] Scramjet 2.x Controller and Wisp transport ready:", {
                 controllerVersion: window.$scramjetController.VERSION,
                 coreVersion: window.$scramjet.versionInfo?.version,
                 prefix: sharedScramjet.prefix,
@@ -854,7 +855,7 @@ async function getSharedScramjet(serviceWorker) {
             sharedScramjet = null;
             sharedScramjetReady = false;
             console.warn(
-                "[StatSJ startup] Initialization attempt " + attempt + "/3 failed:",
+                "[StreamJet startup] Initialization attempt " + attempt + "/3 failed:",
                 error
             );
 
@@ -912,7 +913,7 @@ async function toggleFullscreen() {
         updateFullscreenButton(true);
     } catch (error) {
         // Keep an in-app immersive fallback for browsers that reject the API.
-        console.warn("[StatSJ fullscreen] Native fullscreen unavailable; using immersive layout:", error);
+        console.warn("[StreamJet fullscreen] Native fullscreen unavailable; using immersive layout:", error);
         browser.classList.add("app-fullscreen");
         updateFullscreenButton(true);
     }
@@ -926,7 +927,7 @@ async function exitFullscreen() {
         try {
             await document.exitFullscreen();
         } catch (error) {
-            console.warn("[StatSJ fullscreen] Could not exit native fullscreen:", error);
+            console.warn("[StreamJet fullscreen] Could not exit native fullscreen:", error);
         }
     }
 
@@ -1142,7 +1143,7 @@ async function loadNewTabDocument(tab, frame) {
         for (const byte of bytes) binary += String.fromCharCode(byte);
         frame.frame.src = `data:text/html;base64,${btoa(binary)}`;
     } catch (error) {
-        console.error("[StatSJ New Tab] Could not load the local start page:", error);
+        console.error("[StreamJet New Tab] Could not load the local start page:", error);
     }
 }
 
@@ -1152,9 +1153,9 @@ function createTab(makeActive = true) {
     // Correct static HTML srcset values after Scramjet has parsed them, using
     // its retained original attribute and this frame's URL codec.
     if (window.StreamJetSrcsetRewriter?.installFrame(frame, window.$scramjet)) {
-        console.info("[StatSJ images] Installed comma-safe HTML srcset repair for frame", nextTabId);
+        console.info("[StreamJet images] Installed comma-safe HTML srcset repair for frame", nextTabId);
     } else {
-        console.warn("[StatSJ images] Could not install the HTML srcset repair hook for frame", nextTabId);
+        console.warn("[StreamJet images] Could not install the HTML srcset repair hook for frame", nextTabId);
     }
     // The frame's Scramjet HTML injector adds our console bridge to proxied pages.
     // It reports only serializable console/error data via postMessage.
@@ -1251,7 +1252,7 @@ function startNavigationTimeout(tab) {
             showIframeLoading(false);
             const error = document.getElementById("error");
             const message = document.getElementById("error-message");
-            if (message) message.textContent = "Navigation timed out: " + tab.url + ". Service worker controller: " + (navigator.serviceWorker.controller ? "present" : "MISSING") + ". Proxied frame URL: " + (tab.frame?.frame?.src || "not set") + ". Open the browser console for [StatSJ] diagnostics.";
+            if (message) message.textContent = "Navigation timed out: " + tab.url + ". Service worker controller: " + (navigator.serviceWorker.controller ? "present" : "MISSING") + ". Proxied frame URL: " + (tab.frame?.frame?.src || "not set") + ". Open the browser console for [StreamJet] diagnostics.";
             if (error) error.style.display = "flex";
         }
         updateTabsUI();
@@ -1418,10 +1419,10 @@ function handleSubmit(url) {
     updateTabsUI();
     updateAddressBar();
     updateLoadingBar(tab, 10);
-    console.info("[StatSJ navigation]", input);
+    console.info("[StreamJet navigation]", input);
     try {
         tab.frame.go(input);
-        console.info("[StatSJ navigation] Scramjet frame URL:", tab.frame.frame.src);
+        console.info("[StreamJet navigation] Scramjet frame URL:", tab.frame.frame.src);
     } catch (error) {
         tab.loading = false;
         clearTimeout(tab.navigationTimeout);
@@ -1690,10 +1691,10 @@ async function toggleDevTools() {
         } else {
             eruda.show();
             erudaVisible = true;
-            console.info("[StatSJ DevTools] StreamJet shell console opened. Page-side console forwarding is temporarily disabled while proxy loading is being stabilized.");
+            console.info("[StreamJet DevTools] StreamJet shell console opened. Page-side console forwarding is temporarily disabled while proxy loading is being stabilized.");
         }
     } catch (error) {
-        console.error("[StatSJ DevTools] Could not open the console:", error);
+        console.error("[StreamJet DevTools] Could not open the console:", error);
         notify("error", "Console unavailable",
             error?.message || "The developer console could not be opened.");
     }
@@ -1829,7 +1830,7 @@ document.addEventListener('DOMContentLoaded', async function () {
         // Wait for this registration's installing worker, not merely the
         // origin-wide ready promise (which may resolve to an older active worker).
         const controllingWorker = await waitForServiceWorkerControl(swRegistration, 25000);
-        console.info("[StatSJ startup] Service worker controls this page:", {
+        console.info("[StreamJet startup] Service worker controls this page:", {
             scriptURL: controllingWorker.scriptURL,
             state: controllingWorker.state,
             scope: swRegistration.scope
@@ -1844,7 +1845,7 @@ document.addEventListener('DOMContentLoaded', async function () {
             proxyWarning.hidden = true;
             proxyWarning.style.display = "none";
         }
-        console.info("[StatSJ startup] Scramjet 2.x transport ready.");
+        console.info("[StreamJet startup] Scramjet 2.x transport ready.");
 
         swRegistration.update().catch(error =>
             console.warn("Service worker update check failed:", error)
@@ -1854,7 +1855,7 @@ document.addEventListener('DOMContentLoaded', async function () {
         checkHashParameters();
         showWispConnectionNotice("connected", getSavedWispUrl());
     } catch (err) {
-        console.error("[StatSJ startup] Initialization failed:", err);
+        console.error("[StreamJet startup] Initialization failed:", err);
 
         showWispConnectionNotice(
             "failed",

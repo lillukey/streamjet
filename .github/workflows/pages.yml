@@ -1,4 +1,4 @@
-name: Deploy StatSJ Test to GitHub Pages
+name: Deploy StreamJet to GitHub Pages
 
 on:
   push:

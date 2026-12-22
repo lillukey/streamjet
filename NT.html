@@ -127,7 +127,7 @@
     const engineSelect = $('#engine');
     const DEFAULT_SEARCH_ENGINE = 'https://www.google.com/search?q=';
     // This page is loaded as a data document, so its own origin has no localStorage.
-    // Keep the preference in the parent StatSJ page through a source-checked message.
+    // Keep the preference in the parent StreamJet page through a source-checked message.
     engineSelect.value = DEFAULT_SEARCH_ENGINE;
     window.parent?.postMessage({ type: 'getSearchEngine' }, '*');
     window.addEventListener('message', event => {

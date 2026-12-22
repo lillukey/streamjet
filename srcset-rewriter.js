@@ -288,7 +288,7 @@
         core.Tap.tap(initPostHook, ({ client, window: frameWindow }) => {
             const frameCore = frameWindow?.$scramjet || core;
             if (!installClient(client, frameCore)) {
-                console.warn("[StatSJ images] Could not install client srcset setters.");
+                console.warn("[StreamJet images] Could not install client srcset setters.");
             }
         });
 
