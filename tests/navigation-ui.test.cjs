@@ -179,10 +179,9 @@ test("new tab history starts with an explicit data: entry and truncates forward 
   NavigationUi.recordTabHistory(tab, "https://example.com/one");
   NavigationUi.recordTabHistory(tab, "https://example.com/two");
   NavigationUi.moveTabHistory(tab, "back");
-  // Model the selected page's load completing before a later user navigation.
-  tab.awaitingInitialLoad = false;
-  tab.pendingNavigationUrl = null;
-  NavigationUi.recordTabHistory(tab, "https://example.com/three");
+  // The next navigation is explicitly initiated by the user; this starts
+  // a fresh history entry and resets the preceding redirect-replacement window.
+  NavigationUi.recordUserNavigation(tab, "https://example.com/three");
 
   assert.deepEqual(tab.history, ["data:", "https://example.com/one", "https://example.com/three"]);
   assert.equal(tab.historyIndex, 2);
