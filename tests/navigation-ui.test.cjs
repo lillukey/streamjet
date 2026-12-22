@@ -529,7 +529,7 @@ test("hash-only navigation pushes after interaction while query tracking replace
   const startPageUrl = "data:text/html;base64,PGh0bWw+PC9odG1sPg==";
   const pageUrl = "https://example.com/articles";
   const hashUrl = "https://example.com/articles#section";
-  const trackedUrl = "https://example.com/articles#section?source=tracking";
+  const trackedUrl = "https://example.com/articles?source=tracking#section";
   const tab = {
     history: [startPageUrl, pageUrl],
     historyIndex: 1,
