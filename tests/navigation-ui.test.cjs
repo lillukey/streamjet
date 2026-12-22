@@ -689,7 +689,7 @@ test("clicked same-document anchor links push and Back returns to the page top",
   };
 
   NavigationUi.installFrameInteractionListeners(frameWindow, tab);
-  listeners.get("click")({
+  listeners.get("click").listener({
     isTrusted: true,
     target: anchor,
     composedPath: () => [anchor]
