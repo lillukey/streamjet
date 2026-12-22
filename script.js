@@ -1011,7 +1011,6 @@ async function initializeBrowser() {
     elements.reloadBtn.onclick = () => {
         const tab = getActiveTab();
         if (!tab?.frame || typeof tab.frame.reload !== "function") return;
-        window.StreamJetNavigationUi?.beginTabNavigation(tab, tab.url);
         tab.loading = true;
         startNavigationTimeout(tab);
         tab.frame.reload();
@@ -1210,12 +1209,8 @@ function createTab(makeActive = true) {
         loadStartTime: null,
         navigationTimeout: null,
         startPageUrl: null,
-        awaitingInitialLoad: false,
-        pendingNavigationUrl: null,
-        redirectReplaceUntil: 0,
-        redirectGraceCancelled: false,
-        userInteracted: false,
         historyMutationMode: null,
+        userNavigationPending: false,
         history: ["data:"],
         historyIndex: 0
     };
@@ -1266,7 +1261,7 @@ function createTab(makeActive = true) {
                     );
                     context.window.addEventListener(
                         "hashchange",
-                        () => notify(context.client.url.href, "push"),
+                        () => notify(context.client.url.href, "navigate"),
                         { capture: true }
                     );
                 });
@@ -1350,15 +1345,8 @@ function createTab(makeActive = true) {
         }
 
         if (!tab.localStartPage && tab.url) {
-            const navigationUi = window.StreamJetNavigationUi;
-            const redirectReplaceActive = navigationUi?.isInitialNavigationPending?.(tab) ||
-                tab.awaitingInitialLoad || Boolean(tab.pendingNavigationUrl);
-            navigationUi?.recordTabHistory(tab, tab.url, redirectReplaceActive ? "replace" : "push");
-
-            // Each initial document load renews the post-load redirect grace.
-            // Automatic location/redirect hops during this window keep replacing
-            // the selected slot until a real pointer or keyboard interaction.
-            navigationUi?.completeTabInitialLoad?.(tab, Date.now());
+            // The load's final URL belongs to the selected navigation slot.
+            navigationUi?.recordTabHistory(tab, tab.url, "replace");
         }
         updateTabsUI();
         updateAddressBar();
@@ -1381,7 +1369,6 @@ function startNavigationTimeout(tab) {
         if (!tab.loading) return;
         tab.loading = false;
         tab.loadError = true;
-        window.StreamJetNavigationUi?.cancelTabRedirectGrace(tab);
         if (tab.id === activeTabId) {
             showIframeLoading(false);
             const error = document.getElementById("error");
@@ -1500,13 +1487,7 @@ function navigateTabHistory(direction) {
     tab.loadError = false;
     tab.loading = !navigation.isStartPage;
     tab.loadStartTime = tab.loading ? Date.now() : null;
-    // moveTabHistory marks remote traversals as awaiting their first load;
-    // explicitly keep local start-page traversals out of that state.
-    if (navigation.isStartPage) {
-        tab.awaitingInitialLoad = false;
-        tab.pendingNavigationUrl = null;
-    }
-
+    // Redirects during traversal replace the selected history entry.
     updateTabsUI();
     updateAddressBar();
     updateHistoryButtons();
@@ -1539,7 +1520,6 @@ function navigateTabHistory(direction) {
         }
     } catch (error) {
         tab.loading = false;
-        window.StreamJetNavigationUi?.cancelTabRedirectGrace(tab);
         clearTimeout(tab.navigationTimeout);
         const panel = document.getElementById("error");
         const message = document.getElementById("error-message");
@@ -1648,7 +1628,6 @@ function handleSubmit(url) {
         console.info("[StreamJet navigation] Scramjet frame URL:", tab.frame.frame.src);
     } catch (error) {
         tab.loading = false;
-        window.StreamJetNavigationUi?.cancelTabRedirectGrace(tab);
         clearTimeout(tab.navigationTimeout);
         showIframeLoading(false);
         const panel = document.getElementById("error");

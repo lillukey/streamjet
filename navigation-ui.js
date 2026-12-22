@@ -78,135 +78,102 @@
     return true;
   }
 
-  const REDIRECT_REPLACE_WINDOW_MS = 2500;
-
-  function isInitialNavigationPending(tab, now = Date.now()) {
-    if (!tab) return false;
-    if (tab.awaitingInitialLoad || tab.pendingNavigationUrl) return true;
-    return !tab.redirectGraceCancelled &&
-      !tab.userInteracted &&
-      Number.isFinite(tab.redirectReplaceUntil) &&
-      tab.redirectReplaceUntil > now;
-  }
-
-  function beginTabNavigation(tab, candidateUrl, now = Date.now()) {
-    if (!tab) return false;
-    tab.lastUserNavigationAt = now;
-    tab.userInteracted = false;
-    tab.redirectGraceCancelled = false;
-    tab.redirectReplaceUntil = now + REDIRECT_REPLACE_WINDOW_MS;
-    tab.awaitingInitialLoad = true;
-    tab.pendingNavigationUrl = candidateUrl == null ? null : String(candidateUrl);
-    return true;
-  }
-
-  function recordUserNavigation(tab, candidateUrl, now = Date.now()) {
-    if (!tab) return false;
-
-    // An explicit user navigation starts a new history entry even when the
-    // previous page is still inside its automatic-redirect replacement window.
-    cancelTabRedirectGrace(tab);
-    if (!recordTabHistory(tab, candidateUrl, "push", now)) return false;
-    return beginTabNavigation(tab, candidateUrl, now);
-  }
-
-  function recordFrameNavigation(tab, candidateUrl, now = Date.now()) {
-    if (!tab) return false;
-
-    // Scramjet's location lifecycle hook reports both clicked navigations and
-    // automatic location redirects. The history recorder decides whether this
-    // replaces the current slot (inside grace) or pushes a new slot (after input).
-    if (!recordTabHistory(tab, candidateUrl, "push", now)) return false;
-    return beginTabNavigation(tab, candidateUrl, now);
-  }
-
-  function cancelTabRedirectGrace(tab, now = Date.now()) {
-    if (!tab) return false;
-    tab.lastUserInteractionAt = now;
-    tab.userInteracted = true;
-    tab.redirectGraceCancelled = true;
-    tab.redirectReplaceUntil = 0;
-    tab.awaitingInitialLoad = false;
-    tab.pendingNavigationUrl = null;
-    return true;
-  }
-
-  function markTabUserInteraction(tab, now = Date.now()) {
-    return cancelTabRedirectGrace(tab, now);
-  }
-
-  function completeTabInitialLoad(tab, now = Date.now()) {
-    if (!tab) return false;
-
-    // Clear the first-load marker, then renew the short grace period. A chain
-    // of automatic redirects can span multiple full document load events.
-    tab.awaitingInitialLoad = false;
-    tab.pendingNavigationUrl = null;
-    if (!tab.redirectGraceCancelled && !tab.userInteracted) {
-      tab.redirectReplaceUntil = now + REDIRECT_REPLACE_WINDOW_MS;
-    }
-    return true;
-  }
-
-  function recordTabHistory(tab, candidateUrl, mode = "push", now = Date.now()) {
-    if (!tab) return false;
-    let destination;
+  function parseHttpUrl(value) {
     try {
-      destination = new URL(String(candidateUrl));
+      const destination = new URL(String(value));
+      return destination.protocol === "http:" || destination.protocol === "https:"
+        ? destination
+        : null;
     } catch {
-      return false;
+      return null;
     }
-    if (destination.protocol !== "http:" && destination.protocol !== "https:") return false;
+  }
+
+  function hasSameOriginAndPath(first, second) {
+    const left = parseHttpUrl(first);
+    const right = parseHttpUrl(second);
+    return Boolean(left && right &&
+      left.origin === right.origin &&
+      left.pathname === right.pathname);
+  }
+
+  function recordUserNavigation(tab, candidateUrl) {
+    if (!tab) return false;
+    tab.userNavigationPending = false;
+    return recordTabHistory(tab, candidateUrl, "push");
+  }
+
+  function recordFrameNavigation(tab, candidateUrl) {
+    if (!tab) return false;
+    const destination = parseHttpUrl(candidateUrl);
+    if (!destination) return false;
+
+    // The first location change following trusted frame input is a user
+    // navigation. Redirects after that first change replace its history slot.
+    const mode = tab.userNavigationPending ? "push" : "replace";
+    return recordTabHistory(tab, destination.href, mode);
+  }
+
+  function markTabUserInteraction(tab) {
+    if (!tab) return false;
+    tab.userNavigationPending = true;
+    return true;
+  }
+
+  function recordTabHistory(tab, candidateUrl, mode = "push") {
+    if (!tab || (mode !== "push" && mode !== "replace")) return false;
+    const destination = parseHttpUrl(candidateUrl);
+    if (!destination) return false;
 
     const url = destination.href;
     const history = initializeTabHistory(tab);
     const current = history[tab.historyIndex];
+    if (mode === "replace") tab.userNavigationPending = false;
+
     if (current === url) {
+      if (mode === "push") tab.userNavigationPending = false;
       applyTabHistoryEntry(tab, url);
       return true;
     }
 
-    // While a full document navigation is still settling, redirects belong
-    // to the same user navigation and must replace its current slot.
-    const effectiveMode = isInitialNavigationPending(tab, now) ? "replace" : mode;
-    if (effectiveMode === "replace") {
-      history[tab.historyIndex] = url;
-    } else {
+    // Same-origin, same-path replaceState calls are typically tracking or
+    // telemetry query updates, not navigable route changes.
+    if (mode === "replace" && hasSameOriginAndPath(current, url)) return false;
+
+    if (mode === "push") {
       history.splice(tab.historyIndex + 1);
       history.push(url);
       tab.historyIndex = history.length - 1;
+      tab.userNavigationPending = false;
+    } else {
+      // Automatic redirects and replaceState path changes replace the
+      // selected item without discarding the forward stack.
+      history[tab.historyIndex] = url;
     }
+
     return applyTabHistoryEntry(tab, url);
   }
 
-  function syncTabHistory(tab, candidateUrl, now = Date.now()) {
+  function syncTabHistory(tab, candidateUrl) {
     if (!tab) return false;
-    let destination;
-    try {
-      destination = new URL(String(candidateUrl));
-    } catch {
-      return false;
-    }
-    if (destination.protocol !== "http:" && destination.protocol !== "https:") return false;
+    const destination = parseHttpUrl(candidateUrl);
+    if (!destination) return false;
 
     const url = destination.href;
-    // A navigation traversal or first document load owns the selected slot.
-    // Even a sync/popstate callback must not jump to an older duplicate entry
-    // or append a redirect while that navigation is still loading.
-    if (isInitialNavigationPending(tab, now)) {
-      return recordTabHistory(tab, url, "replace", now);
-    }
-
     const history = initializeTabHistory(tab);
     const existingIndex = history.lastIndexOf(url);
     if (existingIndex !== -1) {
       tab.historyIndex = existingIndex;
+      tab.userNavigationPending = false;
       return applyTabHistoryEntry(tab, url);
     }
-    return recordTabHistory(tab, url, "push", now);
+
+    // Initial sync and popstate are reconciliation signals, not a request to
+    // add a step. Unknown URLs replace the selected entry.
+    return recordTabHistory(tab, url, "replace");
   }
 
-  function moveTabHistory(tab, direction, now = Date.now()) {
+  function moveTabHistory(tab, direction) {
     if (!tab) return null;
     const history = initializeTabHistory(tab);
     const offset = direction === "back" ? -1 : direction === "forward" ? 1 : 0;
@@ -215,25 +182,14 @@
     const nextIndex = tab.historyIndex + offset;
     if (nextIndex < 0 || nextIndex >= history.length) return null;
 
-    tab.historyIndex = nextIndex;
     const url = history[nextIndex];
     if (!applyTabHistoryEntry(tab, url)) return null;
-
-    // Back/Forward is a user navigation. Keep redirects for the selected
-    // remote entry in replace mode across multiple intermediate load events.
-    const isStartPage = isStartPageHistoryEntry(url);
-    if (isStartPage) {
-      tab.awaitingInitialLoad = false;
-      tab.pendingNavigationUrl = null;
-      tab.redirectReplaceUntil = 0;
-      tab.userInteracted = false;
-    } else {
-      beginTabNavigation(tab, url, now);
-    }
+    tab.historyIndex = nextIndex;
+    tab.userNavigationPending = false;
 
     return {
       url,
-      isStartPage,
+      isStartPage: isStartPageHistoryEntry(url),
       historyIndex: tab.historyIndex,
       canGoBack: tab.historyIndex > 0,
       canGoForward: tab.historyIndex < history.length - 1
@@ -293,30 +249,31 @@
   }
 
   const trackedHistoryObjects = new WeakSet();
+  const trackedFrameWindows = new WeakSet();
 
   function installFrameInteractionListeners(frameWindow, tab) {
     if (!frameWindow || typeof frameWindow.addEventListener !== "function" || !tab) {
       return false;
     }
+    if (trackedFrameWindows.has(frameWindow)) return true;
 
     const noteInteraction = event => {
-      // Ignore page-script-synthesized events; only actual input ends redirect
-      // replacement. Capture/passive listeners do not interfere with page code.
       if (event?.isTrusted === false) return;
       markTabUserInteraction(tab);
     };
 
-    for (const type of ["pointerdown", "keydown"]) {
-      try {
+    try {
+      for (const type of ["pointerdown", "keydown"]) {
         frameWindow.addEventListener(type, noteInteraction, {
           capture: true,
           passive: true
         });
-      } catch {
-        return false;
       }
+      trackedFrameWindows.add(frameWindow);
+      return true;
+    } catch {
+      return false;
     }
-    return true;
   }
 
   function installHistoryMutationTracking(historyObject, tab) {
@@ -333,8 +290,6 @@
         const previousMode = tab.historyMutationMode;
         tab.historyMutationMode = mode;
         try {
-          // Scramjet dispatches lifecycle.navigate synchronously inside the
-          // intercepted native method, so the watcher can preserve its mode.
           return Reflect.apply(original, this, args);
         } finally {
           if (previousMode === undefined) delete tab.historyMutationMode;
@@ -346,7 +301,7 @@
         historyObject[method] = wrapped;
         if (historyObject[method] === wrapped) installed++;
       } catch {
-        // Keep other History methods installable if this browser locks one.
+        // Keep the other method available if the browser locks this one.
       }
     }
 
@@ -386,17 +341,14 @@
     focusFrame,
     getTabHistoryState,
     initializeTabHistory,
-    isInitialNavigationPending,
-    beginTabNavigation,
-    cancelTabRedirectGrace,
-    completeTabInitialLoad,
     installFrameInteractionListeners,
     installHistoryMutationTracking,
     markTabUserInteraction,
-    recordFrameNavigation,
-    recordUserNavigation,
     moveTabHistory,
+    parseHttpUrl,
+    recordFrameNavigation,
     recordTabHistory,
+    recordUserNavigation,
     setStartPageHistoryEntry,
     submitAddressBar,
     syncTabHistory,
