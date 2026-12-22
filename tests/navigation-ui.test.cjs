@@ -211,7 +211,7 @@ test("multi-hop server and client redirects replace one selected history entry",
 });
 
 test("trusted input in top-level and child frames allows the next location navigation to push", () => {
-  const tab = { history: [startPageUrl], historyIndex: 0 };
+  const tab = { history: [startPageUrl], historyIndex: 0, userNavigationPending: false };
   const makeWindow = () => {
     const listeners = new Map();
     return {
@@ -231,7 +231,7 @@ test("trusted input in top-level and child frames allows the next location navig
       const registration = frameWindow.listeners.get(type);
       assert.deepEqual(registration.options, { capture: true, passive: true });
       registration.listener({ isTrusted: false });
-      assert.equal(tab.userNavigationPending, undefined);
+      assert.equal(tab.userNavigationPending, false);
       registration.listener({ isTrusted: true });
       assert.equal(tab.userNavigationPending, true);
       tab.userNavigationPending = false;
@@ -365,8 +365,8 @@ test("popstate selects a known entry and replaces unknown URLs without adding a 
   assert.equal(NavigationUi.syncTabHistory(tab, a), true);
   assert.equal(tab.historyIndex, 1);
   assert.equal(NavigationUi.syncTabHistory(tab, c), true);
-  assert.deepEqual(tab.history, [startPageUrl, a, c]);
-  assert.equal(tab.historyIndex, 2);
+  assert.deepEqual(tab.history, [startPageUrl, c, b]);
+  assert.equal(tab.historyIndex, 1);
 });
 
 test("same-path query-only location tweaks without input do not change URL or history", () => {
