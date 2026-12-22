@@ -1006,18 +1006,13 @@ async function initializeBrowser() {
         addrBar: document.getElementById('address-bar'),
     };
 
-    const navigateActiveFrame = method => {
+    elements.backBtn.onclick = () => navigateTabHistory("back");
+    elements.fwdBtn.onclick = () => navigateTabHistory("forward");
+    elements.reloadBtn.onclick = () => {
         const tab = getActiveTab();
-        if (!tab?.frame || typeof tab.frame[method] !== "function") return;
-        window.StreamJetNavigationUi?.blurAddressBar(elements.addrBar);
-        tab.frame[method]();
-        if (tab.id === activeTabId) {
-            window.StreamJetNavigationUi?.focusFrame(tab.frame.frame);
-        }
+        if (!tab?.frame || typeof tab.frame.reload !== "function") return;
+        tab.frame.reload();
     };
-    elements.backBtn.onclick = () => navigateActiveFrame("back");
-    elements.fwdBtn.onclick = () => navigateActiveFrame("forward");
-    elements.reloadBtn.onclick = () => navigateActiveFrame("reload");
     elements.homeBtn.onclick = () => window.location.assign(getBasePath());
     document.getElementById('devtools-btn').onclick = toggleDevTools;
     document.getElementById('wisp-settings-btn').onclick = openSettings;
@@ -1030,7 +1025,10 @@ async function initializeBrowser() {
         if (e.key !== "Enter") return;
         e.preventDefault();
         e.stopPropagation();
-        handleSubmit();
+        window.StreamJetNavigationUi.submitAddressBar(
+            elements.addrBar,
+            rawValue => handleSubmit(rawValue)
+        );
     };
     elements.addrBar.onfocus = () => elements.addrBar.select();
     elements.addrBar.onblur = () => updateAddressBar();
@@ -1151,44 +1149,41 @@ async function loadNewTabDocument(tab, frame) {
         const bytes = new TextEncoder().encode(html);
         let binary = "";
         for (const byte of bytes) binary += String.fromCharCode(byte);
-        frame.frame.src = `data:text/html;base64,${btoa(binary)}`;
+        const dataUrl = `data:text/html;base64,${btoa(binary)}`;
+        tab.startPageUrl = dataUrl;
+        window.StreamJetNavigationUi?.setStartPageHistoryEntry(tab, dataUrl);
+        frame.frame.src = dataUrl;
     } catch (error) {
         console.error("[StreamJet New Tab] Could not load the local start page:", error);
     }
 }
 
-function updateTabUrlFromFrame(tab, url) {
+function updateTabUrlFromFrame(tab, url, historyAction = "push") {
     const navigationUi = window.StreamJetNavigationUi;
-    if (!navigationUi) return false;
+    if (!navigationUi || !tab) return false;
 
     const addressBar = document.getElementById("address-bar");
     const activeElement = document.activeElement;
-    if (tab.id === activeTabId) {
-        navigationUi.blurAddressBarForFrameNavigation(addressBar, activeElement);
+    let updated = false;
+    if (historyAction === "sync") {
+        updated = navigationUi.syncTabHistory(tab, url);
+    } else {
+        updated = navigationUi.recordTabHistory(tab, url, historyAction);
     }
-    const updated = navigationUi.syncTabUrl(
+    if (!updated) return false;
+
+    navigationUi.syncTabUrl(
         tab,
-        url,
+        tab.url,
         activeTabId,
         addressBar,
         activeElement
     );
-    if (!updated) return false;
-
-    try {
-        const destination = new URL(tab.url);
-        if (!tab.title || tab.title === "New Tab" || tab.title === "Loading") {
-            tab.title = destination.hostname;
-        }
-        if (!tab.favicon) {
-            tab.favicon = `https://www.google.com/s2/favicons?domain=${destination.hostname}&sz=32`;
-        }
-    } catch {}
 
     updateTabsUI();
+    updateHistoryButtons();
     return true;
 }
-
 function createTab(makeActive = true) {
     // Capture a tab record before its frame starts loading so URL callbacks
     // always update the correct tab, including background tabs.
@@ -1203,8 +1198,12 @@ function createTab(makeActive = true) {
         loadError: false,
         favicon: null,
         loadStartTime: null,
-        navigationTimeout: null
+        navigationTimeout: null,
+        startPageUrl: null,
+        history: ["data:"],
+        historyIndex: 0
     };
+    window.StreamJetNavigationUi?.initializeTabHistory(tab);
 
     const framePlugins = [];
     const ManagedPlugin = window.$scramjetUtils?.ManagedPlugin;
@@ -1220,21 +1219,26 @@ function createTab(makeActive = true) {
                 this.tap(frameInstance.hooks.init.post, context => {
                     if (!context.isTopLevel) return;
 
-                    const notify = url => {
-                        updateTabUrlFromFrame(tab, url || context.client.url.href);
+                    const notify = (url, action = "push") => {
+                        updateTabUrlFromFrame(tab, url || context.client.url.href, action);
                     };
 
-                    notify(context.client.url.href);
-                    this.tap(context.client.hooks.lifecycle.navigate, (_hookContext, props) => {
-                        notify(props.url);
+                    notify(context.client.url.href, "sync");
+                    this.tap(context.client.hooks.lifecycle.navigate, (hookContext, props) => {
+                        // Scramjet emits lifecycle.navigate for location, History
+                        // API, and fragment changes; append the resulting entry.
+                        notify(props.url, "push");
                     });
-                    for (const eventName of ["popstate", "hashchange"]) {
-                        context.window.addEventListener(
-                            eventName,
-                            () => notify(context.client.url.href),
-                            { capture: true }
-                        );
-                    }
+                    context.window.addEventListener(
+                        "popstate",
+                        () => notify(context.client.url.href, "sync"),
+                        { capture: true }
+                    );
+                    context.window.addEventListener(
+                        "hashchange",
+                        () => notify(context.client.url.href, "push"),
+                        { capture: true }
+                    );
                 });
             }
         }();
@@ -1261,6 +1265,8 @@ function createTab(makeActive = true) {
     frame.frame.addEventListener('load', () => {
         // Local start pages stay outside Scramjet's rewritten remote-URL space.
         if (tab.localStartPage && frame.frame.src.startsWith("data:text/html;base64,")) {
+            tab.startPageUrl = frame.frame.src;
+            window.StreamJetNavigationUi?.setStartPageHistoryEntry(tab, frame.frame.src);
             tab.isNewTab = true;
             tab.title = "New Tab";
             tab.url = "";
@@ -1299,17 +1305,23 @@ function createTab(makeActive = true) {
             } catch { }
 
             try {
-                tab.isNewTab = frame.frame.contentWindow.location.href.includes('NT.html');
+                const frameLocation = frame.frame.contentWindow.location;
+                tab.isNewTab = frameLocation.href.includes("NT.html");
                 if (tab.isNewTab) {
+                    tab.localStartPage = true;
                     tab.title = "New Tab";
                     tab.url = "";
                     tab.favicon = null;
                 }
             } catch {
+                // Cross-origin and data: frame locations are opaque to the shell.
                 tab.isNewTab = false;
             }
         }
 
+        if (!tab.localStartPage && tab.url) {
+            window.StreamJetNavigationUi?.recordTabHistory(tab, tab.url, "push");
+        }
         updateTabsUI();
         updateAddressBar();
         updateLoadingBar(tab, 100);
@@ -1423,6 +1435,76 @@ function updateTabsUI() {
     newBtn.innerHTML = "<i class='fa-solid fa-plus'></i>";
     newBtn.onclick = () => createTab(true);
     container.appendChild(newBtn);
+    updateHistoryButtons();
+}
+
+function updateHistoryButtons() {
+    const tab = getActiveTab();
+    const state = window.StreamJetNavigationUi?.getTabHistoryState(tab) || {
+        canGoBack: false,
+        canGoForward: false
+    };
+    const backButton = document.getElementById("back-btn");
+    const forwardButton = document.getElementById("fwd-btn");
+    if (backButton) backButton.disabled = !state.canGoBack;
+    if (forwardButton) forwardButton.disabled = !state.canGoForward;
+}
+
+function navigateTabHistory(direction) {
+    const tab = getActiveTab();
+    if (!tab?.frame?.frame) return false;
+
+    const navigation = window.StreamJetNavigationUi?.moveTabHistory(tab, direction);
+    if (!navigation) return false;
+
+    clearTimeout(tab.navigationTimeout);
+    tab.loadError = false;
+    tab.loading = !navigation.isStartPage;
+    tab.loadStartTime = tab.loading ? Date.now() : null;
+
+    updateTabsUI();
+    updateAddressBar();
+    updateHistoryButtons();
+
+    try {
+        if (navigation.isStartPage) {
+            // Never inspect contentWindow.history/location on the opaque data:
+            // document. Restore the cached data URL through the parent iframe.
+            tab.localStartPage = true;
+            tab.isNewTab = true;
+            tab.loading = false;
+            if (tab.startPageUrl && tab.startPageUrl.startsWith("data:")) {
+                tab.frame.frame.src = tab.startPageUrl;
+            } else {
+                void loadNewTabDocument(tab, tab.frame);
+            }
+            showIframeLoading(false);
+        } else {
+            tab.localStartPage = false;
+            tab.isNewTab = false;
+            startNavigationTimeout(tab);
+            updateLoadingBar(tab, 10);
+            // Direct navigation uses the explicit stack; it does not call
+            // frame.back()/forward(), which may dereference an opaque data: window.
+            tab.frame.go(navigation.url);
+            window.StreamJetNavigationUi?.blurAddressBar(document.getElementById("address-bar"));
+            if (tab.id === activeTabId) {
+                window.StreamJetNavigationUi?.focusFrame(tab.frame.frame);
+            }
+        }
+    } catch (error) {
+        tab.loading = false;
+        clearTimeout(tab.navigationTimeout);
+        const panel = document.getElementById("error");
+        const message = document.getElementById("error-message");
+        if (message) message.textContent = String(error?.message ?? error ?? "History navigation failed.");
+        if (panel) panel.style.display = "flex";
+    }
+
+    updateTabsUI();
+    updateAddressBar();
+    updateHistoryButtons();
+    return true;
 }
 
 function updateAddressBar() {
@@ -1455,8 +1537,9 @@ function applyDefaultGoogleLanguage(input) {
 
 function handleSubmit(url) {
     const addressBar = document.getElementById("address-bar");
-    // Blur synchronously on submit so the next keypress belongs to page content.
-    window.StreamJetNavigationUi?.blurAddressBar(addressBar);
+    // Capture before any blur: onblur refreshes the bar from the current tab URL.
+    const rawValue = String(url ?? addressBar?.value ?? "").trim();
+    if (!rawValue) return;
 
     const tab = getActiveTab();
     if (!initialWispHandshakeSucceeded || !tab) {
@@ -1465,8 +1548,7 @@ function handleSubmit(url) {
         return;
     }
 
-    let input = (url ?? addressBar?.value ?? "").trim();
-    if (!input) return;
+    let input = rawValue;
 
     // Ignore a duplicate submission for the same tab during rapid Enter/form events.
     const submittedAt = Date.now();
@@ -1488,6 +1570,7 @@ function handleSubmit(url) {
     // this frame is navigating to a remote destination through Scramjet.
     tab.localStartPage = false;
     tab.isNewTab = false;
+    window.StreamJetNavigationUi?.recordTabHistory(tab, input, "push");
 
     // Reflect the normalized destination immediately; waiting for urlchange
     // leaves the raw search text in the address bar while a request is pending.
@@ -1509,7 +1592,10 @@ function handleSubmit(url) {
     updateLoadingBar(tab, 10);
     console.info("[StreamJet navigation]", input);
     try {
+        // frame.go starts the new navigation synchronously; only then blur the
+        // omnibox, so its onblur handler cannot erase the value before capture.
         tab.frame.go(input);
+        window.StreamJetNavigationUi?.blurAddressBar(addressBar);
         if (tab.id === activeTabId) {
             window.StreamJetNavigationUi?.focusFrame(tab.frame.frame);
         }

@@ -5,6 +5,158 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
+  const START_PAGE_HISTORY_ENTRY = "data:";
+
+  function submitAddressBar(addressBar, navigate) {
+    if (!addressBar || typeof navigate !== "function") return false;
+    const rawValue = String(addressBar.value ?? "").trim();
+    if (!rawValue) return false;
+
+    // Start navigation with the captured value first. Blurring fires onblur,
+    // which may refresh the visible address from the tab's previous URL.
+    try {
+      navigate(rawValue);
+    } finally {
+      blurAddressBar(addressBar);
+    }
+    return true;
+  }
+
+  function isStartPageHistoryEntry(entry) {
+    return typeof entry === "string" && entry.startsWith("data:");
+  }
+
+  function initializeTabHistory(tab) {
+    if (!tab) return null;
+    if (!Array.isArray(tab.history) || tab.history.length === 0) {
+      tab.history = [tab.startPageUrl || START_PAGE_HISTORY_ENTRY];
+      tab.historyIndex = 0;
+    } else {
+      const index = Number.isInteger(tab.historyIndex) ? tab.historyIndex : tab.history.length - 1;
+      tab.historyIndex = Math.max(0, Math.min(index, tab.history.length - 1));
+    }
+    return tab.history;
+  }
+
+  function setStartPageHistoryEntry(tab, dataUrl) {
+    if (!tab || !isStartPageHistoryEntry(dataUrl)) return false;
+    const history = initializeTabHistory(tab);
+    const existingIndex = history.findIndex(isStartPageHistoryEntry);
+    if (existingIndex === -1) {
+      history.unshift(dataUrl);
+      tab.historyIndex++;
+    } else {
+      history[existingIndex] = dataUrl;
+    }
+    tab.startPageUrl = dataUrl;
+    return true;
+  }
+
+  function applyTabHistoryEntry(tab, entry) {
+    if (isStartPageHistoryEntry(entry)) {
+      tab.localStartPage = true;
+      tab.isNewTab = true;
+      tab.url = "";
+      tab.title = "New Tab";
+      tab.favicon = null;
+      return true;
+    }
+
+    let destination;
+    try {
+      destination = new URL(String(entry));
+    } catch {
+      return false;
+    }
+    if (destination.protocol !== "http:" && destination.protocol !== "https:") return false;
+
+    tab.localStartPage = false;
+    tab.isNewTab = false;
+    tab.url = destination.href;
+    tab.title = destination.hostname;
+    tab.favicon = `https://www.google.com/s2/favicons?domain=${destination.hostname}&sz=32`;
+    return true;
+  }
+
+  function recordTabHistory(tab, candidateUrl, mode = "push") {
+    if (!tab) return false;
+    let destination;
+    try {
+      destination = new URL(String(candidateUrl));
+    } catch {
+      return false;
+    }
+    if (destination.protocol !== "http:" && destination.protocol !== "https:") return false;
+
+    const url = destination.href;
+    const history = initializeTabHistory(tab);
+    const current = history[tab.historyIndex];
+    if (current === url) {
+      applyTabHistoryEntry(tab, url);
+      return true;
+    }
+
+    if (mode === "replace") {
+      history[tab.historyIndex] = url;
+    } else {
+      history.splice(tab.historyIndex + 1);
+      history.push(url);
+      tab.historyIndex = history.length - 1;
+    }
+    return applyTabHistoryEntry(tab, url);
+  }
+
+  function syncTabHistory(tab, candidateUrl) {
+    if (!tab) return false;
+    let destination;
+    try {
+      destination = new URL(String(candidateUrl));
+    } catch {
+      return false;
+    }
+    if (destination.protocol !== "http:" && destination.protocol !== "https:") return false;
+
+    const url = destination.href;
+    const history = initializeTabHistory(tab);
+    const existingIndex = history.lastIndexOf(url);
+    if (existingIndex !== -1) {
+      tab.historyIndex = existingIndex;
+      return applyTabHistoryEntry(tab, url);
+    }
+    return recordTabHistory(tab, url, "push");
+  }
+
+  function moveTabHistory(tab, direction) {
+    if (!tab) return null;
+    const history = initializeTabHistory(tab);
+    const offset = direction === "back" ? -1 : direction === "forward" ? 1 : 0;
+    if (!offset) return null;
+
+    const nextIndex = tab.historyIndex + offset;
+    if (nextIndex < 0 || nextIndex >= history.length) return null;
+
+    tab.historyIndex = nextIndex;
+    const url = history[nextIndex];
+    if (!applyTabHistoryEntry(tab, url)) return null;
+
+    return {
+      url,
+      isStartPage: isStartPageHistoryEntry(url),
+      historyIndex: tab.historyIndex,
+      canGoBack: tab.historyIndex > 0,
+      canGoForward: tab.historyIndex < history.length - 1
+    };
+  }
+
+  function getTabHistoryState(tab) {
+    if (!tab) return { canGoBack: false, canGoForward: false };
+    const history = initializeTabHistory(tab);
+    return {
+      canGoBack: tab.historyIndex > 0,
+      canGoForward: tab.historyIndex < history.length - 1
+    };
+  }
+
   function blurAddressBar(addressBar) {
     if (!addressBar || typeof addressBar.blur !== "function") return false;
     addressBar.blur();
@@ -59,5 +211,18 @@
     return true;
   }
 
-  return { blurAddressBar, blurAddressBarForFrameNavigation, focusFrame, syncTabUrl };
+  return {
+    START_PAGE_HISTORY_ENTRY,
+    blurAddressBar,
+    blurAddressBarForFrameNavigation,
+    focusFrame,
+    getTabHistoryState,
+    initializeTabHistory,
+    moveTabHistory,
+    recordTabHistory,
+    setStartPageHistoryEntry,
+    submitAddressBar,
+    syncTabHistory,
+    syncTabUrl
+  };
 });

@@ -96,3 +96,91 @@ test("focus helper does not steal focus from a hidden frame", () => {
   assert.equal(NavigationUi.focusFrame(frame), false);
   assert.equal(focusCalls, 0);
 });
+
+
+test("first New Tab URL-bar Enter captures and starts navigation before blur clears the empty tab URL", () => {
+  const addressBar = {
+    value: "example.com",
+    blur() {
+      // This models the shell's onblur handler on a New Tab, which clears the
+      // visible value because the tab has no remote URL yet.
+      this.value = "";
+      this.blurred = true;
+    }
+  };
+  const tab = { url: "", localStartPage: true, title: "New Tab" };
+  const events = [];
+
+  assert.equal(
+    NavigationUi.submitAddressBar(addressBar, rawValue => {
+      events.push(["navigate", rawValue, addressBar.value, tab.url]);
+      tab.url = "https://" + rawValue;
+      tab.localStartPage = false;
+    }),
+    true
+  );
+  events.push(["blur", addressBar.blurred]);
+
+  assert.deepEqual(events, [
+    ["navigate", "example.com", "example.com", ""],
+    ["blur", true]
+  ]);
+  assert.equal(tab.url, "https://example.com");
+});
+
+test("Back from a remote page restores the data: New Tab entry without iframe history access", () => {
+  const tab = {
+    id: 1,
+    title: "example.com",
+    url: "https://example.com/",
+    localStartPage: false,
+    history: ["data:text/html;base64,PGh0bWw+PC9odG1sPg==", "https://example.com/"],
+    historyIndex: 1
+  };
+
+  const result = NavigationUi.moveTabHistory(tab, "back");
+  assert.equal(result.isStartPage, true);
+  assert.equal(result.url, "data:text/html;base64,PGh0bWw+PC9odG1sPg==");
+  assert.equal(tab.historyIndex, 0);
+  assert.equal(tab.localStartPage, true);
+  assert.equal(tab.isNewTab, true);
+  assert.equal(tab.url, "");
+  assert.equal(tab.title, "New Tab");
+  assert.equal(NavigationUi.getTabHistoryState(tab).canGoForward, true);
+});
+
+test("Forward from the data: New Tab entry returns the next URL for direct frame.go navigation", () => {
+  const tab = {
+    id: 1,
+    title: "New Tab",
+    url: "",
+    localStartPage: true,
+    history: ["data:text/html;base64,PGh0bWw+PC9odG1sPg==", "https://example.com/en/g/item"],
+    historyIndex: 0
+  };
+
+  const result = NavigationUi.moveTabHistory(tab, "forward");
+  assert.equal(result.isStartPage, false);
+  assert.equal(result.url, "https://example.com/en/g/item");
+  assert.equal(tab.historyIndex, 1);
+  assert.equal(tab.localStartPage, false);
+  assert.equal(tab.url, "https://example.com/en/g/item");
+  assert.equal(tab.title, "example.com");
+  assert.equal(NavigationUi.getTabHistoryState(tab).canGoBack, true);
+  assert.equal(NavigationUi.getTabHistoryState(tab).canGoForward, false);
+});
+
+test("new tab history starts with an explicit data: entry and truncates forward entries on new navigation", () => {
+  const tab = { id: 3 };
+  NavigationUi.initializeTabHistory(tab);
+  assert.deepEqual(tab.history, ["data:"]);
+  assert.equal(tab.historyIndex, 0);
+
+  NavigationUi.recordTabHistory(tab, "https://example.com/one");
+  NavigationUi.recordTabHistory(tab, "https://example.com/two");
+  NavigationUi.moveTabHistory(tab, "back");
+  NavigationUi.recordTabHistory(tab, "https://example.com/three");
+
+  assert.deepEqual(tab.history, ["data:", "https://example.com/one", "https://example.com/three"]);
+  assert.equal(tab.historyIndex, 2);
+});
