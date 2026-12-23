@@ -182,36 +182,6 @@
     return changed;
   }
 
-  function isGoogleSearchFilterTransition(first, second) {
-    const left = parseHttpUrl(first);
-    const right = parseHttpUrl(second);
-    if (!left || !right ||
-        left.pathname !== "/search" ||
-        right.pathname !== "/search" ||
-        !(left.hostname === "google.com" || left.hostname.endsWith(".google.com")) ||
-        left.origin !== right.origin) {
-      return false;
-    }
-
-    const leftQuery = left.searchParams.get("q");
-    const rightQuery = right.searchParams.get("q");
-    if (!leftQuery || leftQuery !== rightQuery) return false;
-
-    // Google's All / Images / Videos views use distinct result-mode query
-    // parameters. Treat a mode switch as a real visit even when Google reports
-    // it through replaceState or its click event is not visible to the embedder.
-    const leftMode = JSON.stringify([
-      left.searchParams.getAll("udm"),
-      left.searchParams.getAll("tbm")
-    ]);
-    const rightMode = JSON.stringify([
-      right.searchParams.getAll("udm"),
-      right.searchParams.getAll("tbm")
-    ]);
-
-    return leftMode !== rightMode;
-  }
-
   function isDomainOrSubdomain(hostname, domain) {
     return hostname === domain || hostname.endsWith("." + domain);
   }
@@ -487,8 +457,8 @@
       if (differsOnlyByHash(current, url) && kind !== "anchor") return false;
       if (changesOnlyBackgroundTrackingParams(current, url)) return false;
 
-      // A query-only SPA mode switch is a real route when a trusted gesture
-      // is pending; otherwise same-path replaceState remains background noise.
+      // Unrecognized same-path replaceState changes remain background noise.
+      // Known search-mode changes and fresh user actions were promoted above.
       if (!promoteReplaceToPush) return false;
     }
 
