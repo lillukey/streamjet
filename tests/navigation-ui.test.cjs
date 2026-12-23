@@ -865,3 +865,45 @@ test("trusted custom SPA tab gesture promotes same-path replaceState even withou
   assert.deepEqual(tab.history, [startPageUrl, base, mode]);
   assert.equal(tab.url, mode);
 });
+
+
+test("Google All, Images, and Videos result modes each get a Back/Forward history entry", () => {
+  const all = "https://www.google.com/search?q=hi&hl=en";
+  const images = "https://www.google.com/search?q=hi&hl=en&udm=2";
+  const videos = "https://www.google.com/search?q=hi&hl=en&udm=7";
+  const tab = { history: [startPageUrl, all], historyIndex: 1, url: all };
+
+  // Google may update result-mode URLs with replaceState instead of a
+  // conventional link navigation. The visible filter change is still a visit.
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, all, images, videos]);
+  assert.equal(tab.historyIndex, 3);
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, images);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, all);
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, images);
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, videos);
+  assert.deepEqual(tab.history, [startPageUrl, all, images, videos]);
+});
+
+test("Google legacy tbm filter switches are also distinct result-mode visits", () => {
+  const all = "https://www.google.com/search?q=hi&hl=en";
+  const images = "https://www.google.com/search?q=hi&hl=en&tbm=isch";
+  const videos = "https://www.google.com/search?q=hi&hl=en&tbm=vid";
+  const tab = { history: [startPageUrl, all], historyIndex: 1, url: all };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, all, images, videos]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, images);
+});
+
+test("Google search query changes are not mistaken for result-mode switches", () => {
+  const first = "https://www.google.com/search?q=hi&hl=en";
+  const second = "https://www.google.com/search?q=hello&hl=en";
+  const tab = { history: [startPageUrl, first], historyIndex: 1, url: first };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, second, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, first]);
+});

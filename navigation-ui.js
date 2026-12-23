@@ -182,6 +182,36 @@
     return changed;
   }
 
+  function isGoogleSearchFilterTransition(first, second) {
+    const left = parseHttpUrl(first);
+    const right = parseHttpUrl(second);
+    if (!left || !right ||
+        left.pathname !== "/search" ||
+        right.pathname !== "/search" ||
+        !(left.hostname === "google.com" || left.hostname.endsWith(".google.com")) ||
+        left.origin !== right.origin) {
+      return false;
+    }
+
+    const leftQuery = left.searchParams.get("q");
+    const rightQuery = right.searchParams.get("q");
+    if (!leftQuery || leftQuery !== rightQuery) return false;
+
+    // Google's All / Images / Videos views use distinct result-mode query
+    // parameters. Treat a mode switch as a real visit even when Google reports
+    // it through replaceState or its click event is not visible to the embedder.
+    const leftMode = [
+      left.searchParams.getAll("udm").join("\\u0000"),
+      left.searchParams.getAll("tbm").join("\\u0000")
+    ].join("\\u0001");
+    const rightMode = [
+      right.searchParams.getAll("udm").join("\\u0000"),
+      right.searchParams.getAll("tbm").join("\\u0000")
+    ].join("\\u0001");
+
+    return leftMode !== rightMode;
+  }
+
   function clearTabUserNavigation(tab) {
     if (!tab) return false;
     if (tab.userNavigationPendingTimer != null) {
@@ -287,7 +317,8 @@
     const kind = pending ? tab.userNavigationPendingKind : null;
     // replaceState() is common for SPA tabs and mode switches. The fresh
     // trusted-gesture marker is the signal that this query change is user intent.
-    const promoteReplaceToPush = mode === "replace" && pending;
+    const promoteReplaceToPush = mode === "replace" &&
+      (pending || isGoogleSearchFilterTransition(current, url));
     const effectiveMode = promoteReplaceToPush ? "push" : mode;
 
     if (current === url) {
