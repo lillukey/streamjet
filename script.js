@@ -31,7 +31,7 @@ const LIBCURL_MODULE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcur
 const SCRAMJET_CORE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.js";
 const SCRAMJET_WASM_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.wasm";
 const SCRAMJET_INJECT_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist/controller.inject.js";
-const SERVICE_WORKER_SCRIPT = "sw.js?v=20261220-wisp-session-rotation01";
+const SERVICE_WORKER_SCRIPT = "sw.js?v=20261222-navigation-error-recovery01";
 
 // Destination routing decisions survive transport recreation and page reloads.
 // Cache is hostname-based because the same host generally has the same relay reachability.
@@ -1011,9 +1011,19 @@ async function initializeBrowser() {
     elements.reloadBtn.onclick = () => {
         const tab = getActiveTab();
         if (!tab?.frame || typeof tab.frame.reload !== "function") return;
+        if (!window.StreamJetNavigationUi?.beginTabReload(tab)) return;
+        tab.reloadGuardTimer = setTimeout(() => {
+            window.StreamJetNavigationUi?.finishTabReload(tab);
+        }, 15000);
         tab.loading = true;
         startNavigationTimeout(tab);
-        tab.frame.reload();
+        try {
+            tab.frame.reload();
+        } catch (error) {
+            window.StreamJetNavigationUi?.finishTabReload(tab);
+            tab.loading = false;
+            notify("error", "Reload failed", String(error?.message || error));
+        }
     };
     elements.homeBtn.onclick = () => window.location.assign(getBasePath());
     document.getElementById('devtools-btn').onclick = toggleDevTools;
@@ -1290,6 +1300,7 @@ function createTab(makeActive = true) {
     tab.frame = frame;
 
     frame.frame.addEventListener('load', () => {
+        window.StreamJetNavigationUi?.finishTabReload(tab);
         // Local start pages stay outside Scramjet's rewritten remote-URL space.
         if (tab.localStartPage && frame.frame.src.startsWith("data:text/html;base64,")) {
             tab.startPageUrl = frame.frame.src;
@@ -1576,23 +1587,31 @@ function handleSubmit(url) {
         return;
     }
 
-    let input = rawValue;
-
-    // Ignore a duplicate submission for the same tab during rapid Enter/form events.
+    // Ignore duplicate Enter/form events, then normalize searches and URLs before validation.
     const submittedAt = Date.now();
     if (handleSubmit.lastSubmission?.tabId === tab.id &&
-        submittedAt - handleSubmit.lastSubmission.at < 350) {
-        return;
-    }
+        submittedAt - handleSubmit.lastSubmission.at < 350) return;
     handleSubmit.lastSubmission = { tabId: tab.id, at: submittedAt };
 
-    if (!/^https?:\/\//i.test(input)) {
-        input = input.includes('.') && !input.includes(' ')
-            ? `https://${input}`
-            : `${localStorage.getItem("searchEngine") || "https://www.google.com/search?q="}${encodeURIComponent(input)}`;
+    const normalized = window.StreamJetNavigationUi?.normalizeAddressInput(
+        rawValue,
+        localStorage.getItem("searchEngine") || "https://www.google.com/search?q="
+    );
+    if (!normalized?.valid) {
+        const page = "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Invalid address</title><style>body{font:16px system-ui;background:#111318;color:#e8eaf0;display:grid;place-items:center;min-height:100vh;margin:0}main{max-width:520px;padding:28px;background:#1b1e25;border:1px solid #303540;border-radius:14px}p{color:#b8bfcc}</style><main><h1>That address is not valid</h1><p>Enter a valid HTTP or HTTPS URL, or use a search query.</p></main></html>";
+        const dataUrl = "data:text/html;charset=utf-8," + encodeURIComponent(page);
+        window.StreamJetNavigationUi?.recordLocalNavigation(tab, dataUrl);
+        tab.title = "Invalid address";
+        tab.favicon = null;
+        tab.loading = false;
+        tab.loadError = true;
+        clearTimeout(tab.navigationTimeout);
+        tab.frame.frame.src = dataUrl;
+        updateTabsUI();
+        updateAddressBar();
+        return;
     }
-
-    input = applyDefaultGoogleLanguage(input);
+    const input = applyDefaultGoogleLanguage(normalized.url);
 
     // The local New Tab document is only a launch page. From this point onward,
     // this frame is navigating to a remote destination through Scramjet.
@@ -1638,6 +1657,18 @@ function handleSubmit(url) {
         if (panel) panel.style.display = "flex";
     }
 }
+
+window.addEventListener("message", event => {
+    if (event.origin !== location.origin || event.data?.type !== "streamjet-error-search") return;
+    const tab = getActiveTab();
+    if (!tab?.frame?.frame || event.source !== tab.frame.frame.contentWindow) return;
+    const query = String(event.data.query || "").trim().slice(0, 300);
+    if (!query) return;
+    const allowed = ["https://www.google.com/search?q=", "https://search.brave.com/search?q="];
+    const stored = localStorage.getItem("searchEngine");
+    const engine = allowed.includes(stored) ? stored : allowed[0];
+    handleSubmit(engine + encodeURIComponent(query));
+});
 
 function updateLoadingBar(tab, percent) {
     if (tab.id !== activeTabId) return;

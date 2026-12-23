@@ -745,3 +745,38 @@ test("late URL callbacks cannot move the selected history index away from New Ta
   assert.equal(tab.localStartPage, true);
   assert.equal(NavigationUi.getTabHistoryState(tab).canGoForward, true);
 });
+
+
+test("address normalization resolves searches and bare domains before URL validation", () => {
+  assert.deepEqual(NavigationUi.normalizeAddressInput("poki.com"), {
+    valid: true, url: "https://poki.com/"
+  });
+  assert.equal(NavigationUi.normalizeAddressInput("hello world").url,
+    "https://www.google.com/search?q=hello%20world");
+  assert.equal(NavigationUi.normalizeAddressInput("hello", "https://search.brave.com/search?q=").url,
+    "https://search.brave.com/search?q=hello");
+  assert.equal(NavigationUi.normalizeAddressInput("https://[invalid").valid, false);
+  assert.equal(NavigationUi.normalizeAddressInput("javascript:alert(1)").valid, false);
+});
+
+test("rapid reload clicks are debounced until the current reload finishes", () => {
+  const tab = {};
+  assert.equal(NavigationUi.beginTabReload(tab, 1000), true);
+  assert.equal(NavigationUi.beginTabReload(tab, 1100), false);
+  assert.equal(NavigationUi.finishTabReload(tab), true);
+  assert.equal(NavigationUi.beginTabReload(tab, 1500), false, "the post-load debounce remains active");
+  assert.equal(NavigationUi.beginTabReload(tab, 2000), true);
+  assert.equal(NavigationUi.finishTabReload(tab), true);
+});
+
+test("invalid local navigation entries truncate the forward history branch", () => {
+  const tab = {
+    history: ["https://a.example/", "https://b.example/", "https://c.example/"],
+    historyIndex: 1
+  };
+  const dataUrl = "data:text/html,invalid";
+  assert.equal(NavigationUi.recordLocalNavigation(tab, dataUrl), true);
+  assert.deepEqual(tab.history, ["https://a.example/", "https://b.example/", dataUrl]);
+  assert.equal(tab.historyIndex, 2);
+  assert.equal(tab.localStartPage, true);
+});

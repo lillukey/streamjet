@@ -14,6 +14,58 @@
     "control", "enter", "submit"
   ]);
 
+  function normalizeAddressInput(value, searchEngine = "https://www.google.com/search?q=") {
+    const raw = String(value ?? "").trim();
+    if (!raw) return { valid: false, error: "Enter a URL or search query." };
+    let candidate;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+      if (!/^https?:\/\//i.test(raw)) return { valid: false, error: "Only HTTP and HTTPS URLs are supported." };
+      candidate = raw;
+    } else if (!/\s/.test(raw) && /^(?:localhost|(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+)?(?:[/?#].*)?$/i.test(raw)) {
+      candidate = "https://" + raw;
+    } else {
+      const allowed = ["https://www.google.com/search?q=", "https://search.brave.com/search?q="];
+      const engine = allowed.includes(searchEngine) ? searchEngine : allowed[0];
+      candidate = engine + encodeURIComponent(raw);
+    }
+    try {
+      const destination = new URL(candidate);
+      if (!["http:", "https:"].includes(destination.protocol) || !destination.hostname) throw new TypeError("Invalid web URL");
+      return { valid: true, url: destination.href };
+    } catch {
+      return { valid: false, error: "That URL is not valid. Check its address and try again." };
+    }
+  }
+
+  function beginTabReload(tab, now = Date.now(), debounceMs = 900) {
+    if (!tab || tab.reloadInFlight) return false;
+    if (Number.isFinite(tab.lastReloadAt) && now - tab.lastReloadAt < debounceMs) return false;
+    tab.lastReloadAt = now;
+    tab.reloadInFlight = true;
+    return true;
+  }
+
+  function finishTabReload(tab) {
+    if (!tab) return false;
+    clearTimeout(tab.reloadGuardTimer);
+    tab.reloadGuardTimer = null;
+    const wasInFlight = Boolean(tab.reloadInFlight);
+    tab.reloadInFlight = false;
+    return wasInFlight;
+  }
+
+  function recordLocalNavigation(tab, dataUrl) {
+    if (!tab || typeof dataUrl !== "string" || !dataUrl.startsWith("data:")) return false;
+    const history = initializeTabHistory(tab);
+    history.splice(tab.historyIndex + 1);
+    history.push(dataUrl);
+    tab.historyIndex = history.length - 1;
+    tab.startPageUrl = dataUrl;
+    tab.localStartPage = true;
+    tab.isNewTab = true;
+    tab.url = "";
+    return true;
+  }
   function submitAddressBar(addressBar, navigate) {
     if (!addressBar || typeof navigate !== "function") return false;
     const rawValue = String(addressBar.value ?? "").trim();
@@ -567,6 +619,10 @@
 
   return {
     START_PAGE_HISTORY_ENTRY,
+    normalizeAddressInput,
+    beginTabReload,
+    finishTabReload,
+    recordLocalNavigation,
     blurAddressBar,
     blurAddressBarForFrameNavigation,
     focusFrame,

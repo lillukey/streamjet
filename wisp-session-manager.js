@@ -5,11 +5,13 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
-  const RETRYABLE_CURL_CODES = new Set([28, 35, 52, 56]);
+  // Curl 35 is a destination TLS handshake failure, not proof that the shared Wisp HTTPSession is unhealthy.
+  // Rotating on it can poison unrelated hosts.
+  const RETRYABLE_CURL_CODES = new Set([28, 52, 56]);
   const ROTATION_CLOSE_CODES = new Set([1006, 1012, 1013]);
-  const CURL_ERROR_MESSAGE_PATTERN = /error code\s*(?:[:=]\s*)?(?:28|35|52|56)\b/i;
+  const CURL_ERROR_MESSAGE_PATTERN = /error code\s*(?:[:=]\s*)?(?:28|52|56)\b/i;
   const ROTATION_ERROR_PATTERN =
-    /too many subrequests|connection.?throttled|session.?rotat|wisp session|wisp.*closed|service restart|websocket.*closed|socket.*closed|connection reset|ssl connect error|timeout was reached|timed out|empty reply from server|0x49|close.*(?:1012|0x49|73)/i;
+    /too many subrequests|connection.?throttled|session.?rotat|wisp session|wisp.*closed|service restart|websocket.*closed|socket.*closed|connection reset|timeout was reached|timed out|empty reply from server|0x49|close.*(?:1012|0x49|73)/i;
 
   function isSessionRotationError(error, seen = new Set(), depth = 0) {
     if (depth > 5 || error == null) return false;
@@ -46,6 +48,8 @@
       this.initPromise = null;
       this.initialized = Boolean(client.ready);
       this.generation = 0;
+      this.rotationRequired = false;
+      this.lastRotationError = null;
       this.clientStates = new WeakMap();
       this.clientStates.set(client, {
         client,
@@ -185,6 +189,8 @@
         this.client = replacement;
         this.getClientState(replacement);
         this.initialized = true;
+        this.rotationRequired = false;
+        this.lastRotationError = null;
         this.generation++;
         // The old HTTPSession remains alive until all its response streams
         // have ended or been canceled.
@@ -204,13 +210,20 @@
       } catch (error) {
         // Keep the old client available for diagnosis; the next retry may
         // attempt another rotation after the service becomes reachable.
-        if (this.client === previousClient) this.initialized = false;
+        if (this.client === previousClient) {
+          this.initialized = false;
+          this.rotationRequired = true;
+          this.lastRotationError = error;
+        }
         throw error;
       }
     }
 
     async request(remote, method, body, headers, signal) {
       if (this.rotationPromise) await this.rotationPromise;
+      if (this.rotationRequired) {
+        await this.rotate(this.lastRotationError || "previous Wisp replacement failed", this.client);
+      }
       await this.init();
       const currentClient = this.client;
       const clientState = this.getClientState(currentClient);

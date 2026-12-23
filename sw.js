@@ -365,10 +365,47 @@ self.addEventListener("message", (event) => {
   }
 });
 
-const RETRYABLE_CURL_ERROR_CODES = new Set([28, 35, 52, 56]);
+function escapeNavigationErrorHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, character => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  })[character]);
+}
+function createNavigationErrorResponse(request, error, targetUrl = extractScramjetDestination(request.url)) {
+  const isDocument = request.mode === "navigate" || request.destination === "document";
+  if (!isDocument) return new Response("", { status: 502, statusText: "Bad Gateway", headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+  const target = targetUrl?.href || request.url;
+  const hostname = targetUrl?.hostname || "the requested site";
+  const message = String(error?.message || error || "The request could not be completed.").slice(0, 1200);
+  const relayFailure = /wisp|relay|session.?rotat|connection.?throttled|service restart|websocket.*closed|socket.*closed/i.test(message);
+  const category = relayFailure ? "Wisp relay connection issue" : "Target-site connection or TLS issue";
+  const explanation = relayFailure ? "StreamJet could not complete the connection through its selected Wisp relay." : "The target site could not complete its connection. DNS resolution and TLS handshake failures can cause this.";
+  const safeTarget = escapeNavigationErrorHtml(target);
+  const safeHostname = escapeNavigationErrorHtml(hostname);
+  const safeMessage = escapeNavigationErrorHtml(message);
+  const safeCategory = escapeNavigationErrorHtml(category);
+  const safeExplanation = escapeNavigationErrorHtml(explanation);
+  const html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>502 — Page could not load</title>" +
+    "<style>:root{color-scheme:dark;font:16px/1.55 system-ui;background:#111318;color:#e8eaf0}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px}main{width:min(100%,620px);padding:30px;border:1px solid #303540;border-radius:16px;background:#1b1e25}h1{font-size:1.55rem}.host,pre{overflow-wrap:anywhere}p{color:#b8bfcc}pre{white-space:pre-wrap;background:#12151b;padding:12px;border-radius:8px}.actions{display:flex;gap:12px;margin-top:24px}button{border:0;border-radius:8px;padding:11px 16px;font:inherit;font-weight:600;cursor:pointer;background:#4b83ed;color:white}.secondary{background:#303744}</style></head><body><main>" +
+    "<h1>502 — This page could not load</h1><p class=\"host\">Target: <strong>" + safeHostname + "</strong></p><p><strong>" + safeCategory + "</strong></p><p>" + safeExplanation + "</p><pre>" + safeMessage + "</pre>" +
+    "<div class=\"actions\"><button id=\"reload\" type=\"button\">Reload</button><button id=\"search\" class=\"secondary\" type=\"button\">Search the web</button></div><span id=\"search-query\" hidden>" + safeHostname + "</span><span id=\"target-url\" hidden>" + safeTarget + "</span>" +
+    "<script>document.getElementById(\"reload\").addEventListener(\"click\",function(){location.reload()});document.getElementById(\"search\").addEventListener(\"click\",function(){parent.postMessage({type:\"streamjet-error-search\",query:document.getElementById(\"search-query\").textContent},\"*\")});<\/script></main></body></html>";
+  return new Response(html, { status: 502, statusText: "Bad Gateway", headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
+}
+async function routeWithNavigationErrorPage(event, route) {
+  try { return await route(); }
+  catch (error) {
+    console.error("[StreamJet navigation] Proxied request failed:", error);
+    return createNavigationErrorResponse(event.request, error);
+  }
+}
+function isTargetConnectionFailure(value) {
+  return /error code\s*[:=]?\s*35\b|ssl connect error|could not resolve host|name or service not known|getaddrinfo|dns resolution|failed to resolve/i.test(String(value?.message || value || ""));
+}
+
+const RETRYABLE_CURL_ERROR_CODES = new Set([28, 52, 56]);
 const RETRYABLE_WISP_CLOSE_CODES = new Set([73, 1006, 1012, 1013]);
 const RETRYABLE_SCRAMJET_ERROR_PATTERN =
-  /error\s+code\s*[:=]?\s*(?:28|35|52|56)\b|timed\s+out|empty\s+reply|connection\s+reset|SSL connect error|too many subrequests|connection.?throttled|session.?rotat|service restart|wisp.*closed|close.*(?:1012|0x49|73)|0x49/i;
+  /error\s+code\s*[:=]?\s*(?:28|52|56)\b|timed\s+out|empty\s+reply|connection\s+reset|too many subrequests|connection.?throttled|session.?rotat|service restart|wisp.*closed|close.*(?:1012|0x49|73)|0x49/i;
 
 function isRetryableScramjetError(error, seen = new Set()) {
   if (!error || (typeof error !== "object" && typeof error !== "string")) {
@@ -411,13 +448,14 @@ async function routeWithScramjetRetry(event) {
       try {
         const response = await self.$scramjetController.route(event);
         let hasTransientResponseError = false;
-
+        let diagnosticResponseText = "";
         if (canRetry && response.status === 500) {
           try {
-            const responseText = await response.clone().text();
-            hasTransientResponseError = isRetryableScramjetError(responseText);
-          } catch {
-            // If the diagnostic body cannot be read, preserve the original response.
+            diagnosticResponseText = await response.clone().text();
+            if (isTargetConnectionFailure(diagnosticResponseText)) throw new Error(diagnosticResponseText);
+            hasTransientResponseError = isRetryableScramjetError(diagnosticResponseText);
+          } catch (error) {
+            if (isTargetConnectionFailure(error)) throw error;
           }
         }
 
@@ -427,9 +465,8 @@ async function routeWithScramjetRetry(event) {
           releaseRetrySlot = null;
         }
 
-        if (!hasTransientResponseError || retries >= 2) {
-          return response;
-        }
+        if (!hasTransientResponseError) return response;
+        if (retries >= 2) throw new Error(diagnosticResponseText || "Wisp relay request failed after retries.");
       } catch (error) {
         if (releaseRetrySlot) {
           releaseRetrySlot();
@@ -464,11 +501,9 @@ self.addEventListener("fetch", (event) => {
     (method === "GET" || method === "HEAD") && !request.body;
 
   if (!ENABLE_ADBLOCK) {
-    event.respondWith(
-      canRetry
-        ? routeWithScramjetRetry(event)
-        : controller.route(event)
-    );
+    event.respondWith(routeWithNavigationErrorPage(event, () =>
+      canRetry ? routeWithScramjetRetry(event) : controller.route(event)
+    ));
     return;
   }
 
@@ -502,8 +537,8 @@ self.addEventListener("fetch", (event) => {
       return createAdBlockResponse(request);
     }
 
-    return canRetry
-      ? routeWithScramjetRetry(event)
-      : controller.route(event);
+    return routeWithNavigationErrorPage(event, () =>
+      canRetry ? routeWithScramjetRetry(event) : controller.route(event)
+    );
   })());
 });
