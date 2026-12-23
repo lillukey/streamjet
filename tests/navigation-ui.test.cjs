@@ -909,3 +909,146 @@ test("Google search query changes are not mistaken for result-mode switches", ()
   assert.equal(NavigationUi.recordTabHistory(tab, second, "replace"), false);
   assert.deepEqual(tab.history, [startPageUrl, first]);
 });
+
+
+test("Google mode URLs that omit q retain the search term across All, Images, Videos, and AI Mode", () => {
+  const all = "https://www.google.com/search?q=hi&hl=en";
+  const images = "https://www.google.com/search?hl=en&udm=2";
+  const videos = "https://www.google.com/search?hl=en&udm=vids";
+  const ai = "https://www.google.com/search?hl=en&udm=50";
+  const tab = { history: [startPageUrl, all], historyIndex: 1, url: all };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(tab.history[2], "https://www.google.com/search?hl=en&udm=2&q=hi");
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.equal(tab.history[3], "https://www.google.com/search?hl=en&udm=vids&q=hi");
+  assert.equal(NavigationUi.recordTabHistory(tab, ai, "replace"), true);
+  assert.equal(tab.history[4], "https://www.google.com/search?hl=en&udm=50&q=hi");
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, tab.history[3]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, tab.history[2]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, all);
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, tab.history[2]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, tab.history[3]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, tab.history[4]);
+});
+
+test("Google numeric and named aliases for the same mode do not create duplicate entries", () => {
+  const numeric = "https://www.google.com/search?q=hi&udm=7";
+  const named = "https://www.google.com/search?q=hi&udm=vids";
+  const tab = { history: [startPageUrl, numeric], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, named, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, numeric]);
+});
+
+test("Google mode switch preserves tracking parameters but does not record tracking-only updates", () => {
+  const all = "https://www.google.com/search?q=hi";
+  const images = "https://www.google.com/search?q=hi&udm=2&sca_esv=123&ved=456";
+  const trackedImages = images + "&ei=abc&utm_source=test";
+  const tab = { history: [startPageUrl, all], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, trackedImages, "replace"), false);
+  assert.equal(tab.history.length, 3);
+});
+
+test("Google filter transition with a different query is not merged into the previous search", () => {
+  const all = "https://www.google.com/search?q=hi";
+  const otherQuery = "https://www.google.com/search?q=hello&udm=2";
+  const tab = { history: [startPageUrl, all], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, otherQuery, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, all]);
+});
+
+test("Bing web, image, and video result paths are separate history entries", () => {
+  const web = "https://www.bing.com/search?q=hi";
+  const images = "https://www.bing.com/images/search?q=hi";
+  const videos = "https://www.bing.com/videos/search?q=hi";
+  const tab = { history: [startPageUrl, web], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, web, images, videos]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, images);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, web);
+});
+
+test("DuckDuckGo ia/iax vertical changes create separate entries", () => {
+  const web = "https://duckduckgo.com/?q=hi";
+  const images = "https://duckduckgo.com/?q=hi&ia=images&iax=images";
+  const videos = "https://duckduckgo.com/?q=hi&ia=videos&iax=videos";
+  const tab = { history: [startPageUrl, web], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, web, images, videos]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, images);
+});
+
+test("Brave and Ecosia vertical paths are distinct result-mode visits", () => {
+  const cases = [
+    {
+      web: "https://search.brave.com/search?q=hi",
+      images: "https://search.brave.com/images?q=hi",
+      videos: "https://search.brave.com/videos?q=hi"
+    },
+    {
+      web: "https://www.ecosia.org/search?q=hi",
+      images: "https://www.ecosia.org/images?q=hi",
+      videos: "https://www.ecosia.org/videos?q=hi"
+    }
+  ];
+
+  for (const urls of cases) {
+    const tab = { history: [startPageUrl, urls.web], historyIndex: 1 };
+    assert.equal(NavigationUi.recordTabHistory(tab, urls.images, "replace"), true);
+    assert.equal(NavigationUi.recordTabHistory(tab, urls.videos, "replace"), true);
+    assert.deepEqual(tab.history, [startPageUrl, urls.web, urls.images, urls.videos]);
+    assert.equal(NavigationUi.moveTabHistory(tab, "back").url, urls.images);
+  }
+});
+
+test("Yahoo image and video subdomains create separate entries", () => {
+  const web = "https://search.yahoo.com/search?p=hi";
+  const images = "https://images.search.yahoo.com/search/images?p=hi";
+  const videos = "https://video.search.yahoo.com/search/video?p=hi";
+  const tab = { history: [startPageUrl, web], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, web, images, videos]);
+});
+
+test("Qwant t parameter vertical changes create separate entries", () => {
+  const web = "https://www.qwant.com/?q=hi&t=web";
+  const images = "https://www.qwant.com/?q=hi&t=images";
+  const videos = "https://www.qwant.com/?q=hi&t=videos";
+  const tab = { history: [startPageUrl, web], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, web, images, videos]);
+});
+
+test("unrecognized hosts and unrelated route changes are not treated as search mode switches", () => {
+  const current = "https://notgoogle.com/search?q=hi";
+  const destination = "https://notgoogle.com/search?q=hi&udm=2";
+  const tab = { history: [startPageUrl, current], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, destination, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, current]);
+});
+
+test("a search-mode selection after Back truncates the previous Forward branch", () => {
+  const web = "https://www.bing.com/search?q=hi";
+  const images = "https://www.bing.com/images/search?q=hi";
+  const videos = "https://www.bing.com/videos/search?q=hi";
+  const oldForward = "https://www.bing.com/news/search?q=hi";
+  const tab = { history: [startPageUrl, web, images, oldForward], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, web, videos]);
+  assert.equal(tab.historyIndex, 2);
+});

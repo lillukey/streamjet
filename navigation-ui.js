@@ -212,6 +212,158 @@
     return leftMode !== rightMode;
   }
 
+  function isDomainOrSubdomain(hostname, domain) {
+    return hostname === domain || hostname.endsWith("." + domain);
+  }
+
+  function getGoogleSearchMode(url) {
+    const udm = String(url.searchParams.get("udm") || "").trim().toLowerCase();
+    if (udm) {
+      const namedModes = {
+        "2": "images",
+        "7": "videos",
+        "vids": "videos",
+        "12": "news",
+        "14": "web",
+        "web": "web",
+        "18": "forums",
+        "28": "shopping",
+        "36": "books",
+        "39": "short-videos",
+        "short_vids": "short-videos",
+        "50": "ai"
+      };
+      return namedModes[udm] || "udm:" + udm;
+    }
+
+    const tbm = String(url.searchParams.get("tbm") || "").trim().toLowerCase();
+    if (!tbm) return "all";
+    const legacyModes = {
+      isch: "images",
+      vid: "videos",
+      nws: "news",
+      shop: "shopping",
+      bks: "books"
+    };
+    return legacyModes[tbm] || "tbm:" + tbm;
+  }
+
+  function getSearchPageInfo(value) {
+    const url = parseHttpUrl(value);
+    if (!url) return null;
+
+    const hostname = url.hostname.toLowerCase().replace(/\\.$/, "");
+    const pathname = url.pathname.replace(/\\/+$/, "") || "/";
+    const isGoogleDomain = hostname === "google.com" ||
+      isDomainOrSubdomain(hostname, "google.com") ||
+      /(?:^|\\.)google\\.(?:com(?:\\.[a-z]{2})?|co\\.[a-z]{2}|[a-z]{2,3})$/.test(hostname);
+
+    if (isGoogleDomain && pathname === "/search") {
+      return {
+        engine: "google",
+        mode: getGoogleSearchMode(url),
+        queryParam: "q",
+        url
+      };
+    }
+
+    if (isDomainOrSubdomain(hostname, "bing.com")) {
+      const modes = {
+        "/search": "web",
+        "/images/search": "images",
+        "/videos/search": "videos",
+        "/news/search": "news"
+      };
+      const mode = modes[pathname];
+      return mode ? { engine: "bing", mode, queryParam: "q", url } : null;
+    }
+
+    if (isDomainOrSubdomain(hostname, "duckduckgo.com") && pathname === "/") {
+      const mode = String(
+        url.searchParams.get("iax") || url.searchParams.get("ia") || "web"
+      ).trim().toLowerCase();
+      return {
+        engine: "duckduckgo",
+        mode,
+        queryParam: "q",
+        url
+      };
+    }
+
+    if (hostname === "search.brave.com") {
+      const modes = {
+        "/search": "web",
+        "/images": "images",
+        "/videos": "videos",
+        "/news": "news"
+      };
+      const mode = modes[pathname];
+      return mode ? { engine: "brave", mode, queryParam: "q", url } : null;
+    }
+
+    if (isDomainOrSubdomain(hostname, "ecosia.org")) {
+      const modes = {
+        "/search": "web",
+        "/images": "images",
+        "/videos": "videos",
+        "/news": "news"
+      };
+      const mode = modes[pathname];
+      return mode ? { engine: "ecosia", mode, queryParam: "q", url } : null;
+    }
+
+    if (hostname === "search.yahoo.com" && /^\\/search(?:\\/|$)/.test(pathname)) {
+      return { engine: "yahoo", mode: "web", queryParam: "p", url };
+    }
+    if (hostname === "images.search.yahoo.com" &&
+        /^\\/search(?:\\/images)?(?:\\/|$)/.test(pathname)) {
+      return { engine: "yahoo", mode: "images", queryParam: "p", url };
+    }
+    if (hostname === "video.search.yahoo.com" &&
+        /^\\/search(?:\\/video)?(?:\\/|$)/.test(pathname)) {
+      return { engine: "yahoo", mode: "videos", queryParam: "p", url };
+    }
+
+    if (isDomainOrSubdomain(hostname, "qwant.com") && pathname === "/") {
+      const mode = String(url.searchParams.get("t") || "web").trim().toLowerCase();
+      return {
+        engine: "qwant",
+        mode,
+        queryParam: "q",
+        url
+      };
+    }
+
+    return null;
+  }
+
+  function normalizeSearchModeTransition(currentValue, destinationValue) {
+    const current = getSearchPageInfo(currentValue);
+    const destination = getSearchPageInfo(destinationValue);
+    if (!current || !destination ||
+        current.engine !== destination.engine ||
+        current.mode === destination.mode) {
+      return null;
+    }
+
+    // A vertical switch belongs to the current search only when the source
+    // has a real query and the destination either keeps it or omits it.
+    // Never merge two different queries into one search-history sequence.
+    const currentQuery = current.url.searchParams.get(current.queryParam);
+    if (currentQuery == null || !currentQuery.trim()) return null;
+
+    if (destination.url.searchParams.has(destination.queryParam)) {
+      const destinationQuery = destination.url.searchParams.get(destination.queryParam);
+      if (!destinationQuery || destinationQuery !== currentQuery) return null;
+    } else {
+      // Some Google result modes omit q even though the query remains visible
+      // in the page. Store it in the URL so the entry can be restored directly.
+      destination.url.searchParams.set(destination.queryParam, currentQuery);
+    }
+
+    return destination.url.href;
+  }
+
   function clearTabUserNavigation(tab) {
     if (!tab) return false;
     if (tab.userNavigationPendingTimer != null) {
@@ -310,15 +462,17 @@
     const destination = parseHttpUrl(candidateUrl);
     if (!destination) return false;
 
-    const url = destination.href;
     const history = initializeTabHistory(tab);
     const current = history[tab.historyIndex];
+    const searchModeUrl = normalizeSearchModeTransition(current, destination.href);
+    const url = searchModeUrl || destination.href;
     const pending = isUserNavigationPending(tab, now);
     const kind = pending ? tab.userNavigationPendingKind : null;
-    // replaceState() is common for SPA tabs and mode switches. The fresh
-    // trusted-gesture marker is the signal that this query change is user intent.
+    // A recognized search-result mode switch is a distinct visit even when
+    // the engine reports it through replaceState or its tab click is not
+    // exposed as a semantic link/button to the browser wrapper.
     const promoteReplaceToPush = mode === "replace" &&
-      (pending || isGoogleSearchFilterTransition(current, url));
+      (pending || Boolean(searchModeUrl));
     const effectiveMode = promoteReplaceToPush ? "push" : mode;
 
     if (current === url) {
