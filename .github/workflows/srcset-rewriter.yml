@@ -17,6 +17,7 @@ on:
       - "tests/wisp-session-manager.test.cjs"
       - "tests/retry-policy.test.cjs"
       - "tests/navigation-ui.test.cjs"
+      - "tests/sw-error-response.test.cjs"
       - ".github/workflows/srcset-rewriter.yml"
   pull_request:
     paths:
@@ -30,6 +31,7 @@ on:
       - "tests/wisp-session-manager.test.cjs"
       - "tests/retry-policy.test.cjs"
       - "tests/navigation-ui.test.cjs"
+      - "tests/sw-error-response.test.cjs"
       - ".github/workflows/srcset-rewriter.yml"
   workflow_dispatch:
 
@@ -58,5 +60,6 @@ jobs:
           node --check tests/wisp-session-manager.test.cjs
           node --check tests/retry-policy.test.cjs
           node --check tests/navigation-ui.test.cjs
-      - name: Run srcset and Wisp transport regression tests
-        run: node --test tests/srcset-rewriter.test.cjs tests/wisp-session-manager.test.cjs tests/retry-policy.test.cjs tests/navigation-ui.test.cjs
+          node --check tests/sw-error-response.test.cjs
+      - name: Run navigation, service-worker, and transport regression tests
+        run: node --test tests/srcset-rewriter.test.cjs tests/wisp-session-manager.test.cjs tests/retry-policy.test.cjs tests/navigation-ui.test.cjs tests/sw-error-response.test.cjs
