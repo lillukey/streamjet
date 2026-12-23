@@ -1087,3 +1087,162 @@ test("result-mode URLs without a known prior query are not grouped", () => {
   assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), false);
   assert.deepEqual(tab.history, [startPageUrl, images]);
 });
+
+
+test("parent navigation generations invalidate callbacks from the previous document", () => {
+  const docA = {};
+  const docB = {};
+  const tab = { history: [startPageUrl, "https://example.com/a"], historyIndex: 1 };
+
+  const firstGeneration = NavigationUi.beginTabNavigation(tab);
+  const stateA = NavigationUi.bindTabFrameDocument(tab, docA, docA, "https://example.com/a");
+  assert.equal(stateA.generation, firstGeneration);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, stateA, docA), true);
+
+  const secondGeneration = NavigationUi.beginTabNavigation(tab);
+  assert.ok(secondGeneration > firstGeneration);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, stateA, docA), false);
+
+  const stateB = NavigationUi.bindTabFrameDocument(tab, docB, docB, "https://example.com/b");
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, stateB, docB), true);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, stateA, docA), false);
+});
+
+test("a delayed init callback cannot replace the state for the current frame document", () => {
+  const oldDocument = {};
+  const currentDocument = {};
+  const tab = { navigationGeneration: 4 };
+
+  const currentState = NavigationUi.bindTabFrameDocument(
+    tab, currentDocument, currentDocument, "https://example.com/current"
+  );
+  assert.ok(currentState);
+
+  const staleState = NavigationUi.bindTabFrameDocument(
+    tab, oldDocument, currentDocument, "https://example.com/old"
+  );
+  assert.equal(staleState, null);
+  assert.equal(tab.frameDocumentState, currentState);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, currentState, currentDocument), true);
+});
+
+test("a user navigation intent preserves callbacks from its own document but rejects its delayed load event", () => {
+  const doc = {};
+  const tab = {};
+  const state = NavigationUi.bindTabFrameDocument(tab, doc, doc, "https://example.com/start");
+
+  const generation = NavigationUi.beginTabNavigation(tab, { preserveCurrentDocument: true });
+  assert.equal(state.generation, generation);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, state, doc), true);
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, state, doc), false);
+
+  const nextDocument = {};
+  const nextState = NavigationUi.bindTabFrameDocument(
+    tab, nextDocument, nextDocument, "https://example.com/next"
+  );
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, nextState, nextDocument), true);
+});
+
+test("same-document hash Back/Forward preserves its document generation", () => {
+  const base = "https://example.com/article";
+  const hash = "https://example.com/article#section";
+  const doc = {};
+  const tab = { history: [startPageUrl, base, hash], historyIndex: 2 };
+  const state = NavigationUi.bindTabFrameDocument(tab, doc, doc, hash);
+
+  const back = NavigationUi.moveTabHistory(tab, "back");
+  assert.equal(back.url, base);
+  assert.equal(back.isSameDocument, true);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, state, doc), true);
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, state, doc), true);
+});
+
+test("rapid Forward clicks invalidate each superseded document and retain only the final Document", () => {
+  const all = "https://www.google.com/search?q=hi";
+  const images = "https://www.google.com/search?q=hi&udm=2";
+  const videos = "https://www.google.com/search?q=hi&udm=vids";
+  const ai = "https://www.google.com/search?q=hi&udm=50";
+  const docs = [{}, {}, {}, {}];
+  const tab = { history: [startPageUrl, all, images, videos, ai], historyIndex: 1 };
+  const allState = NavigationUi.bindTabFrameDocument(tab, docs[0], docs[0], all);
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, images);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, allState, docs[0]), false);
+  const imagesState = NavigationUi.bindTabFrameDocument(tab, docs[1], docs[1], images);
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, videos);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, imagesState, docs[1]), false);
+  const videosState = NavigationUi.bindTabFrameDocument(tab, docs[2], docs[2], videos);
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, ai);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, videosState, docs[2]), false);
+  const aiState = NavigationUi.bindTabFrameDocument(tab, docs[3], docs[3], ai);
+
+  assert.equal(tab.historyIndex, 4);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, aiState, docs[3]), true);
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, aiState, docs[3]), true);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, allState, docs[0]), false);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, imagesState, docs[1]), false);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, videosState, docs[2]), false);
+});
+
+test("a stale load event from the outgoing document cannot finish a newer navigation", () => {
+  const oldDocument = {};
+  const newDocument = {};
+  const tab = {};
+  const oldState = NavigationUi.bindTabFrameDocument(
+    tab, oldDocument, oldDocument, "https://example.com/old"
+  );
+
+  NavigationUi.beginTabNavigation(tab);
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, oldState, oldDocument), false);
+
+  const newState = NavigationUi.bindTabFrameDocument(
+    tab, newDocument, newDocument, "https://example.com/new"
+  );
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, newState, newDocument), true);
+  assert.equal(NavigationUi.completeTabFrameNavigation(tab, newDocument), true);
+  assert.equal(tab.navigationSourceDocument, null);
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, newState, newDocument), true);
+});
+
+test("frame interaction callback is limited to actionable same-tab intents", () => {
+  const listeners = new Map();
+  const tab = {};
+  let navigationIntents = 0;
+  const frameWindow = {
+    location: { href: "https://example.com/start" },
+    addEventListener(type, listener) { listeners.set(type, listener); }
+  };
+  const anchor = {
+    tagName: "A",
+    getAttribute(name) { return name === "href" ? "/next" : null; }
+  };
+  const blankAnchor = {
+    tagName: "A",
+    getAttribute(name) {
+      if (name === "href") return "/new-tab";
+      if (name === "target") return "_blank";
+      return null;
+    }
+  };
+
+  NavigationUi.installFrameInteractionListeners(frameWindow, tab, () => navigationIntents++);
+  listeners.get("click")({
+    isTrusted: true, target: anchor, composedPath: () => [anchor]
+  });
+  assert.equal(navigationIntents, 1);
+
+  listeners.get("click")({
+    isTrusted: true, target: blankAnchor, composedPath: () => [blankAnchor]
+  });
+  assert.equal(navigationIntents, 1);
+
+  const nonNavigationTarget = { tagName: "DIV", getAttribute: () => null };
+  listeners.get("click")({
+    isTrusted: true,
+    target: nonNavigationTarget,
+    composedPath: () => [nonNavigationTarget]
+  });
+  assert.equal(navigationIntents, 1);
+});

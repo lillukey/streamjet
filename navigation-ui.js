@@ -51,8 +51,80 @@
     return wasInFlight;
   }
 
+  function beginTabNavigation(tab, options = {}) {
+    if (!tab) return null;
+    const currentGeneration = Number.isSafeInteger(tab.navigationGeneration) &&
+      tab.navigationGeneration >= 0 ? tab.navigationGeneration : 0;
+    const generation = currentGeneration >= Number.MAX_SAFE_INTEGER ? 1 : currentGeneration + 1;
+    const sourceDocument = tab.frameDocumentState?.document || tab.lastLoadedDocument || null;
+
+    tab.navigationGeneration = generation;
+    tab.expectedDocumentGeneration = generation;
+    tab.navigationSourceDocument = sourceDocument;
+    tab.navigationExpectedDocumentChange = options.sameDocument !== true;
+
+    if (options.preserveCurrentDocument && tab.frameDocumentState) {
+      tab.frameDocumentState.generation = generation;
+    }
+    return generation;
+  }
+
+  function bindTabFrameDocument(tab, frameDocument, currentFrameDocument, initialUrl = "") {
+    if (!tab || !frameDocument || frameDocument !== currentFrameDocument) return null;
+    const state = {
+      document: frameDocument,
+      generation: Number.isSafeInteger(tab.navigationGeneration) ? tab.navigationGeneration : 0,
+      url: String(initialUrl || "")
+    };
+    tab.frameDocumentState = state;
+    return state;
+  }
+
+  function isCurrentTabFrameDocument(tab, state, currentFrameDocument) {
+    return Boolean(
+      tab && state && state === tab.frameDocumentState &&
+      state.document === currentFrameDocument &&
+      state.generation === (Number.isSafeInteger(tab.navigationGeneration)
+        ? tab.navigationGeneration
+        : 0)
+    );
+  }
+
+  function isCurrentTabFrameLoad(tab, state, currentFrameDocument) {
+    if (!tab || !currentFrameDocument) return false;
+    const generation = Number.isSafeInteger(tab.navigationGeneration) ? tab.navigationGeneration : 0;
+    if (tab.expectedDocumentGeneration !== generation) return false;
+
+    const sourceDocument = tab.navigationSourceDocument || null;
+    const documentChanged = currentFrameDocument !== sourceDocument;
+    if (tab.navigationExpectedDocumentChange !== false && !documentChanged) return false;
+
+    if (isCurrentTabFrameDocument(tab, state, currentFrameDocument)) return true;
+
+    // Service-worker error pages may not run Scramjet's client init hook.
+    // A genuinely changed Document still belongs to this navigation generation.
+    return documentChanged;
+  }
+
+  function completeTabFrameNavigation(tab, currentFrameDocument) {
+    if (!tab || !currentFrameDocument) return false;
+    const generation = Number.isSafeInteger(tab.navigationGeneration) ? tab.navigationGeneration : 0;
+    if (tab.expectedDocumentGeneration !== generation) return false;
+    if (tab.navigationExpectedDocumentChange !== false &&
+        currentFrameDocument === (tab.navigationSourceDocument || null)) return false;
+
+    tab.lastLoadedDocument = currentFrameDocument;
+    tab.navigationSourceDocument = null;
+    tab.navigationExpectedDocumentChange = false;
+    if (tab.frameDocumentState?.document !== currentFrameDocument) {
+      tab.frameDocumentState = null;
+    }
+    return true;
+  }
+
   function recordLocalNavigation(tab, dataUrl) {
     if (!tab || typeof dataUrl !== "string" || !dataUrl.startsWith("data:")) return false;
+    beginTabNavigation(tab);
     const history = initializeTabHistory(tab);
     history.splice(tab.historyIndex + 1);
     history.push(dataUrl);
@@ -375,6 +447,7 @@
   function recordUserNavigation(tab, candidateUrl) {
     if (!tab) return false;
     clearTabUserNavigation(tab);
+    beginTabNavigation(tab);
     return recordTabHistory(tab, candidateUrl, "push");
   }
 
@@ -518,14 +591,21 @@
     const nextIndex = tab.historyIndex + offset;
     if (nextIndex < 0 || nextIndex >= history.length) return null;
 
+    const currentUrl = history[tab.historyIndex];
     const url = history[nextIndex];
     if (!applyTabHistoryEntry(tab, url)) return null;
     tab.historyIndex = nextIndex;
     clearTabUserNavigation(tab);
+    const isSameDocument = differsOnlyByHash(currentUrl, url);
+    beginTabNavigation(tab, {
+      preserveCurrentDocument: isSameDocument,
+      sameDocument: isSameDocument
+    });
 
     return {
       url,
       isStartPage: isStartPageHistoryEntry(url),
+      isSameDocument,
       historyIndex: tab.historyIndex,
       canGoBack: tab.historyIndex > 0,
       canGoForward: tab.historyIndex < history.length - 1
@@ -692,7 +772,7 @@
     return "interaction";
   }
 
-  function installFrameInteractionListeners(frameWindow, tab) {
+  function installFrameInteractionListeners(frameWindow, tab, onNavigationIntent = null) {
     if (!frameWindow || typeof frameWindow.addEventListener !== "function" || !tab) {
       return false;
     }
@@ -718,6 +798,13 @@
 
       const kind = getGestureKind(event, eventType, frameWindow, elements);
       markTabUserInteraction(tab, { kind });
+      if (NAVIGATION_INTENT_KINDS.has(kind) && typeof onNavigationIntent === "function") {
+        try {
+          onNavigationIntent(kind, eventType);
+        } catch (error) {
+          console.warn("[StreamJet navigation] Could not mark a frame navigation intent:", error);
+        }
+      }
     };
 
     try {
@@ -810,7 +897,12 @@
     START_PAGE_HISTORY_ENTRY,
     normalizeAddressInput,
     beginTabReload,
+    beginTabNavigation,
+    bindTabFrameDocument,
+    completeTabFrameNavigation,
     finishTabReload,
+    isCurrentTabFrameDocument,
+    isCurrentTabFrameLoad,
     recordLocalNavigation,
     blurAddressBar,
     blurAddressBarForFrameNavigation,
