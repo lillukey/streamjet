@@ -158,6 +158,35 @@
       left.pathname === right.pathname);
   }
 
+  const BACKGROUND_TRACKING_PARAM_PATTERN = /^(?:sca_esv|sxsrf|ved|ei|utm_.+)$/i;
+
+  function changesOnlyBackgroundTrackingParams(first, second) {
+    const left = parseHttpUrl(first);
+    const right = parseHttpUrl(second);
+    if (!left || !right ||
+        left.origin !== right.origin ||
+        left.pathname !== right.pathname ||
+        left.hash !== right.hash) {
+      return false;
+    }
+
+    const keys = new Set([
+      ...left.searchParams.keys(),
+      ...right.searchParams.keys()
+    ]);
+    let changed = false;
+    for (const key of keys) {
+      const before = left.searchParams.getAll(key);
+      const after = right.searchParams.getAll(key);
+      if (before.length === after.length && before.every((value, index) => value === after[index])) {
+        continue;
+      }
+      changed = true;
+      if (!BACKGROUND_TRACKING_PARAM_PATTERN.test(key)) return false;
+    }
+    return changed;
+  }
+
   function clearTabUserNavigation(tab) {
     if (!tab) return false;
     if (tab.userNavigationPendingTimer != null) {
@@ -271,10 +300,16 @@
       return true;
     }
 
-    // Same-origin, same-path replaceState calls remain background telemetry
-    // unless a fresh trusted navigation gesture explains the SPA query change.
-    // A promoted push updates tab.url for the shell address bar as well.
-    if (effectiveMode === "replace" && hasSameOriginAndPath(current, url)) return false;
+    if (effectiveMode === "replace" && hasSameOriginAndPath(current, url)) {
+      // Intermediate fragments and pure tracking-param mutations must not
+      // consume a pending click before the page's actual SPA destination arrives.
+      if (differsOnlyByHash(current, url) && kind !== "anchor") return false;
+      if (changesOnlyBackgroundTrackingParams(current, url)) return false;
+
+      // A query-only SPA mode switch is a real route when a trusted gesture
+      // is pending; otherwise same-path replaceState remains background noise.
+      if (!promoteReplaceToPush) return false;
+    }
 
     if (effectiveMode === "push") {
       history.splice(tab.historyIndex + 1);
