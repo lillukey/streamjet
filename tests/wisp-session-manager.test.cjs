@@ -164,7 +164,7 @@ test("a non-transient request error leaves the active client untouched", async (
     assert.equal(rotating.generation, 0);
 });
 
-test("TypeError messages without .code classify curl 28, 35, 52, and 56", () => {
+test("TypeError messages without .code classify curl 28, 52, and 56 but exclude 35", () => {
     for (const code of [28, 52, 56]) {
         const error = new TypeError("Request failed with error code " + code + ": transport failure");
         assert.equal(Object.hasOwn(error, "code"), false);
@@ -271,6 +271,7 @@ test("a failed replacement is retried before the old HTTPSession is reused", asy
         /error code 28/
     );
     assert.equal(rotating.rotationRequired, true);
+    assert.equal(rotating.ready, false);
 
     const response = await rotating.request(new URL("https://search.example/"), "GET", null, [], undefined);
     assert.deepEqual(response, { ok: true, generation: 1 });

@@ -154,11 +154,14 @@
     }
 
     get ready() {
-      return Boolean(this.client && this.client.ready && !this.rotationPromise);
+      return Boolean(this.client && this.client.ready && !this.rotationPromise && !this.rotationRequired);
     }
 
     async init() {
       if (this.rotationPromise) await this.rotationPromise;
+      if (this.rotationRequired) {
+        await this.rotate(this.lastRotationError || "previous Wisp replacement failed", this.client);
+      }
       if (this.initialized) return;
       if (this.initPromise) return this.initPromise;
 
