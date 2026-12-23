@@ -200,14 +200,14 @@
     // Google's All / Images / Videos views use distinct result-mode query
     // parameters. Treat a mode switch as a real visit even when Google reports
     // it through replaceState or its click event is not visible to the embedder.
-    const leftMode = [
-      left.searchParams.getAll("udm").join("\\u0000"),
-      left.searchParams.getAll("tbm").join("\\u0000")
-    ].join("\\u0001");
-    const rightMode = [
-      right.searchParams.getAll("udm").join("\\u0000"),
-      right.searchParams.getAll("tbm").join("\\u0000")
-    ].join("\\u0001");
+    const leftMode = JSON.stringify([
+      left.searchParams.getAll("udm"),
+      left.searchParams.getAll("tbm")
+    ]);
+    const rightMode = JSON.stringify([
+      right.searchParams.getAll("udm"),
+      right.searchParams.getAll("tbm")
+    ]);
 
     return leftMode !== rightMode;
   }

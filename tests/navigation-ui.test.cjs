@@ -876,6 +876,8 @@ test("Google All, Images, and Videos result modes each get a Back/Forward histor
   // Google may update result-mode URLs with replaceState instead of a
   // conventional link navigation. The visible filter change is still a visit.
   assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  const imagesWithTracking = "https://www.google.com/search?q=hi&hl=en&udm=2&sca_esv=123&ved=456";
+  assert.equal(NavigationUi.recordTabHistory(tab, imagesWithTracking, "replace"), false);
   assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
   assert.deepEqual(tab.history, [startPageUrl, all, images, videos]);
   assert.equal(tab.historyIndex, 3);
