@@ -1240,7 +1240,6 @@ function createTab(makeActive = true) {
         navigationExpectedDocumentChange: true,
         frameDocumentState: null,
         lastLoadedDocument: null,
-        hasNavigationWatcher: false,
         history: ["data:"],
         historyIndex: 0
     };
@@ -1270,11 +1269,9 @@ function createTab(makeActive = true) {
                     };
 
                     if (!context.isTopLevel) {
-                        navigationUi?.installFrameInteractionListeners(
-                            context.window,
-                            tab,
-                            onNavigationIntent
-                        );
+                        // Child-frame input must not advance the top-level
+                        // document generation; its own navigation is isolated.
+                        navigationUi?.installFrameInteractionListeners(context.window, tab);
                         return;
                     }
 
@@ -1330,7 +1327,6 @@ function createTab(makeActive = true) {
             }
         }();
         framePlugins.push(urlWatcher);
-        tab.hasNavigationWatcher = true;
     } else {
         console.warn("[StreamJet navigation] Scramjet URL watcher utilities did not load.");
     }
