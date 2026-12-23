@@ -2013,6 +2013,22 @@ function waitForServiceWorkerControl(registration, timeoutMs = 25000) {
             inspectWorker(registration.installing);
             const controller = navigator.serviceWorker.controller;
             if (isExpectedWorker(controller)) {
+                // If this page was already controlled by an older version,
+                // reload once so all page-side Scramjet code starts under the
+                // newly activated worker rather than mixing worker versions.
+                if (currentController && !isExpectedWorker(currentController)) {
+                    const reloadGuardKey = "streamjet:sw-controller-reload";
+                    try {
+                        if (sessionStorage.getItem(reloadGuardKey) !== expectedScript) {
+                            sessionStorage.setItem(reloadGuardKey, expectedScript);
+                            console.info("[StreamJet startup] Updated service worker took control; reloading once for a clean controller session.");
+                            location.reload();
+                        }
+                    } catch (error) {
+                        // Fail closed: never reload when the loop guard cannot be persisted.
+                        console.warn("[StreamJet startup] Could not persist the service-worker reload guard; skipping automatic reload.", error);
+                    }
+                }
                 finish(controller);
             }
         };
@@ -2056,16 +2072,20 @@ document.addEventListener('DOMContentLoaded', async function () {
             throw new Error("This browser does not support service workers, which are required for proxied pages.");
         }
 
-        // Register the current version and wait until this exact worker controls
-        // the page before allowing any Scramjet frames to be created.
+        // Register the current version, then attach the controller watcher
+        // before requesting an update so a fast activation cannot be missed.
         swRegistration = await navigator.serviceWorker.register(
             getBasePath() + SERVICE_WORKER_SCRIPT,
             { scope: getBasePath(), updateViaCache: "none" }
         );
 
-        // Wait for this registration's installing worker, not merely the
-        // origin-wide ready promise (which may resolve to an older active worker).
-        const controllingWorker = await waitForServiceWorkerControl(swRegistration, 25000);
+        // Observe this registration's exact worker, not merely the origin-wide
+        // ready promise (which may resolve to an older active worker).
+        const controlPromise = waitForServiceWorkerControl(swRegistration, 25000);
+        swRegistration.update().catch(error =>
+            console.warn("[StreamJet startup] Service worker update check failed:", error)
+        );
+        const controllingWorker = await controlPromise;
         console.info("[StreamJet startup] Service worker controls this page:", {
             scriptURL: controllingWorker.scriptURL,
             state: controllingWorker.state,
@@ -2082,10 +2102,6 @@ document.addEventListener('DOMContentLoaded', async function () {
             proxyWarning.style.display = "none";
         }
         console.info("[StreamJet startup] Scramjet 2.x transport ready.");
-
-        swRegistration.update().catch(error =>
-            console.warn("Service worker update check failed:", error)
-        );
 
         if (tabs.length === 0) createTab(true);
         checkHashParameters();
