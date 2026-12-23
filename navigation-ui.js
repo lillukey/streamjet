@@ -10,11 +10,6 @@
   const NAVIGATION_INTENT_KINDS = new Set([
     "anchor", "link", "control", "enter", "submit"
   ]);
-  // Trusted gestures can surface as replaceState() on SPA routes, including
-  // links and custom controls that switch modes without changing the pathname.
-  const REPLACE_TO_PUSH_INTENT_KINDS = new Set([
-    "anchor", "link", "control", "enter", "submit"
-  ]);
 
   function normalizeAddressInput(value, searchEngine = "https://www.google.com/search?q=") {
     const raw = String(value ?? "").trim();
@@ -290,8 +285,9 @@
     const current = history[tab.historyIndex];
     const pending = isUserNavigationPending(tab, now);
     const kind = pending ? tab.userNavigationPendingKind : null;
-    const promoteReplaceToPush = mode === "replace" &&
-      pending && REPLACE_TO_PUSH_INTENT_KINDS.has(kind);
+    // replaceState() is common for SPA tabs and mode switches. The fresh
+    // trusted-gesture marker is the signal that this query change is user intent.
+    const promoteReplaceToPush = mode === "replace" && pending;
     const effectiveMode = promoteReplaceToPush ? "push" : mode;
 
     if (current === url) {

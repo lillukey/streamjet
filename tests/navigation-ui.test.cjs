@@ -835,3 +835,33 @@ test("background same-path replaceState tracking parameters remain ignored witho
   assert.equal(tab.url, base);
   assert.equal(tab.userNavigationPending, undefined);
 });
+
+
+test("trusted custom SPA tab gesture promotes same-path replaceState even without button or link semantics", () => {
+  const base = "https://www.google.com/search?q=hi&hl=en";
+  const mode = "https://www.google.com/search?q=hi&hl=en&udm=50";
+  const tab = { history: [startPageUrl, base], historyIndex: 1, url: base };
+  const listeners = new Map();
+  const customTab = {
+    tagName: "DIV",
+    getAttribute(name) { return name === "role" ? "tab" : null; }
+  };
+  const frameWindow = {
+    location: { href: base },
+    document: { querySelector: () => null },
+    addEventListener(type, listener) { listeners.set(type, listener); }
+  };
+
+  NavigationUi.installFrameInteractionListeners(frameWindow, tab);
+  listeners.get("click")({
+    isTrusted: true,
+    target: customTab,
+    composedPath: () => [customTab]
+  });
+  assert.equal(tab.userNavigationPending, true);
+  assert.equal(tab.userNavigationPendingKind, "interaction");
+
+  assert.equal(NavigationUi.recordTabHistory(tab, mode, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, base, mode]);
+  assert.equal(tab.url, mode);
+});
