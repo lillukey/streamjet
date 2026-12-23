@@ -1052,3 +1052,38 @@ test("a search-mode selection after Back truncates the previous Forward branch",
   assert.deepEqual(tab.history, [startPageUrl, web, videos]);
   assert.equal(tab.historyIndex, 2);
 });
+
+
+test("search result paths tolerate trailing slashes and regional Google domains", () => {
+  const bingWeb = "https://www.bing.com/search/?q=hi";
+  const bingImages = "https://www.bing.com/images/search/?q=hi";
+  const tab = { history: [startPageUrl, bingWeb], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, bingImages, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, bingWeb, bingImages]);
+
+  const googleWeb = "https://www.google.co.uk/search?q=hi";
+  const googleVideos = "https://www.google.co.uk/search?udm=vids";
+  const googleTab = { history: [startPageUrl, googleWeb], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(googleTab, googleVideos, "replace"), true);
+  assert.equal(googleTab.history[2], "https://www.google.co.uk/search?udm=vids&q=hi");
+});
+
+test("a result-mode URL with an explicitly empty query does not inherit an old query", () => {
+  const web = "https://www.google.com/search?q=hi";
+  const emptyImages = "https://www.google.com/search?q=&udm=2";
+  const tab = { history: [startPageUrl, web], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, emptyImages, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, web]);
+});
+
+test("result-mode URLs without a known prior query are not grouped", () => {
+  const images = "https://www.google.com/search?udm=2";
+  const videos = "https://www.google.com/search?udm=vids";
+  const tab = { history: [startPageUrl, images], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, images]);
+});

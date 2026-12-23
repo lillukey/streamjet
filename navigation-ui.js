@@ -252,11 +252,11 @@
     const url = parseHttpUrl(value);
     if (!url) return null;
 
-    const hostname = url.hostname.toLowerCase().replace(/\\.$/, "");
-    const pathname = url.pathname.replace(/\\/+$/, "") || "/";
+    const hostname = url.hostname.toLowerCase().replace(/\.$/, "");
+    const pathname = url.pathname.replace(/\/+$/, "") || "/";
     const isGoogleDomain = hostname === "google.com" ||
       isDomainOrSubdomain(hostname, "google.com") ||
-      /(?:^|\\.)google\\.(?:com(?:\\.[a-z]{2})?|co\\.[a-z]{2}|[a-z]{2,3})$/.test(hostname);
+      /(?:^|\.)google\.(?:com(?:\.[a-z]{2})?|co\.[a-z]{2}|[a-z]{2,3})$/.test(hostname);
 
     if (isGoogleDomain && pathname === "/search") {
       return {
@@ -312,15 +312,15 @@
       return mode ? { engine: "ecosia", mode, queryParam: "q", url } : null;
     }
 
-    if (hostname === "search.yahoo.com" && /^\\/search(?:\\/|$)/.test(pathname)) {
+    if (hostname === "search.yahoo.com" && /^\/search(?:\/|$)/.test(pathname)) {
       return { engine: "yahoo", mode: "web", queryParam: "p", url };
     }
     if (hostname === "images.search.yahoo.com" &&
-        /^\\/search(?:\\/images)?(?:\\/|$)/.test(pathname)) {
+        /^\/search(?:\/images)?(?:\/|$)/.test(pathname)) {
       return { engine: "yahoo", mode: "images", queryParam: "p", url };
     }
     if (hostname === "video.search.yahoo.com" &&
-        /^\\/search(?:\\/video)?(?:\\/|$)/.test(pathname)) {
+        /^\/search(?:\/video)?(?:\/|$)/.test(pathname)) {
       return { engine: "yahoo", mode: "videos", queryParam: "p", url };
     }
 
