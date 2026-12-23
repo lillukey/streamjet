@@ -391,11 +391,50 @@ function createNavigationErrorResponse(request, error, targetUrl = extractScramj
     "<script>document.getElementById(\"reload\").addEventListener(\"click\",function(){location.reload()});document.getElementById(\"search\").addEventListener(\"click\",function(){parent.postMessage({type:\"streamjet-error-search\",query:document.getElementById(\"search-query\").textContent},\"*\")});<\/script></main></body></html>";
   return new Response(html, { status: 502, statusText: "Bad Gateway", headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
 }
+function isScramjetNavigationRequest(request) {
+  try {
+    const requestUrl = new URL(request.url);
+    return requestUrl.pathname.startsWith(SCRAMJET_FRAME_PREFIX_PATH);
+  } catch {
+    return false;
+  }
+}
+
 async function routeWithNavigationErrorPage(event, route) {
-  try { return await route(); }
-  catch (error) {
+  const request = event.request;
+  try {
+    const response = await route();
+
+    // Scramjet can catch the transport exception itself and return an ordinary
+    // HTTP 500 response. Inspect a clone so the caller's response body stays intact.
+    if (response?.status === 500) {
+      let diagnostic = "";
+      try {
+        diagnostic = await response.clone().text();
+      } catch (error) {
+        console.warn("[StreamJet navigation] Could not inspect Scramjet's 500 response:", error);
+      }
+      if (diagnostic.trimStart().startsWith("Internal Service Worker Error:")) {
+        console.error("[StreamJet navigation] Scramjet returned an internal routing error:", diagnostic);
+        return createNavigationErrorResponse(request, diagnostic);
+      }
+    }
+
+    // Static hosts can answer unknown /scramjet/ paths with their own 404
+    // instead of letting Scramjet handle the destination URL.
+    if (response?.status === 404 &&
+        (request.mode === "navigate" || request.destination === "document") &&
+        isScramjetNavigationRequest(request)) {
+      return createNavigationErrorResponse(
+        request,
+        "The proxied destination could not be reached. The /scramjet/ request fell through to the static host and returned HTTP 404."
+      );
+    }
+
+    return response;
+  } catch (error) {
     console.error("[StreamJet navigation] Proxied request failed:", error);
-    return createNavigationErrorResponse(event.request, error);
+    return createNavigationErrorResponse(request, error);
   }
 }
 function isTargetConnectionFailure(value) {
@@ -493,9 +532,17 @@ async function routeWithScramjetRetry(event) {
 
 self.addEventListener("fetch", (event) => {
   const controller = self.$scramjetController;
-  if (!controller?.shouldRoute(event)) return;
-
   const request = event.request;
+  const isTopLevelDocument = request.mode === "navigate" || request.destination === "document";
+
+  // A rewritten navigation can miss Scramjet's router entirely. Intercept that
+  // /scramjet/ request anyway, so a static-host 404 becomes the useful 502 page.
+  if (!controller?.shouldRoute(event)) {
+    if (isTopLevelDocument && isScramjetNavigationRequest(request)) {
+      event.respondWith(routeWithNavigationErrorPage(event, () => fetch(request)));
+    }
+    return;
+  }
   const method = request.method.toUpperCase();
   const canRetry =
     (method === "GET" || method === "HEAD") && !request.body;

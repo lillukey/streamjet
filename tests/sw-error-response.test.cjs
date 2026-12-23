@@ -30,6 +30,7 @@ function loadServiceWorker() {
   };
   const source = fs.readFileSync(path.join(__dirname, "..", "sw.js"), "utf8");
   vm.runInNewContext(source, context, { filename: "sw.js" });
+  context.__listeners = listeners;
   return context;
 }
 
@@ -98,4 +99,74 @@ test("curl 35 is treated as a target failure, not a retryable relay-session erro
   assert.equal(context.isTargetConnectionFailure("Request failed with error code 35: SSL connect error"), true);
   assert.equal(context.isRetryableScramjetError("Request failed with error code 35: SSL connect error"), false);
   assert.equal(context.isRetryableScramjetError("Wisp connection throttled"), true);
+});
+
+
+test("Scramjet internal 500 responses become top-level 502 HTML error pages", async () => {
+  const context = loadServiceWorker();
+  const request = {
+    url: "https://streamjet.example/scramjet/controller/frame/https%3A%2F%2Fwiwieoisdflasdkfals.com%2F",
+    mode: "navigate",
+    destination: "document"
+  };
+  const internalResponse = new Response(
+    "Internal Service Worker Error: TypeError: Request failed with error code 60: SSL peer certificate or SSH remote key was not OK",
+    { status: 500, headers: { "Content-Type": "text/plain" } }
+  );
+  const response = await context.routeWithNavigationErrorPage(
+    { request },
+    async () => internalResponse
+  );
+  assert.equal(response.status, 502);
+  assert.match(response.headers.get("content-type"), /text\/html/);
+  const html = await response.text();
+  assert.match(html, /wiwieoisdflasdkfals\.com/);
+  assert.match(html, /Target-site connection or TLS issue/);
+  assert.match(html, /SSL peer certificate/);
+  assert.match(html, /Reload/);
+  assert.match(html, /Search the web/);
+  assert.match(await internalResponse.text(), /^Internal Service Worker Error:/,
+    "inspection must not consume the Scramjet response body");
+});
+
+test("Scramjet internal 500 subresource responses are converted without HTML", async () => {
+  const context = loadServiceWorker();
+  const request = {
+    url: "https://streamjet.example/scramjet/controller/frame/https%3A%2F%2Fcdn.example%2Fapp.js",
+    mode: "cors",
+    destination: "script"
+  };
+  const response = await context.routeWithNavigationErrorPage(
+    { request },
+    async () => new Response("Internal Service Worker Error: curl error 6", { status: 500 })
+  );
+  assert.equal(response.status, 502);
+  assert.match(response.headers.get("content-type"), /text\/plain/);
+  assert.equal(await response.text(), "");
+});
+
+test("unrouted /scramjet/ document DNS failures do not fall through to a static-host 404", async () => {
+  const context = loadServiceWorker();
+  context.fetch = async () => new Response("Not Found", { status: 404 });
+  const request = {
+    url: "https://streamjet.example/scramjet/controller/frame/https%3A%2F%2Fwiwieoisdflasdkfals.com%2F",
+    mode: "navigate",
+    destination: "document",
+    method: "GET",
+    body: null
+  };
+  let responsePromise;
+  const event = {
+    request,
+    respondWith(value) { responsePromise = Promise.resolve(value); },
+    waitUntil() {}
+  };
+  context.__listeners.get("fetch")(event);
+  assert.ok(responsePromise, "the service worker should claim this unrouted proxy navigation");
+  const response = await responsePromise;
+  assert.equal(response.status, 502);
+  assert.match(response.headers.get("content-type"), /text\/html/);
+  const html = await response.text();
+  assert.match(html, /HTTP 404/);
+  assert.match(html, /wiwieoisdflasdkfals\.com/);
 });

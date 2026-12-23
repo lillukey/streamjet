@@ -10,8 +10,10 @@
   const NAVIGATION_INTENT_KINDS = new Set([
     "anchor", "link", "control", "enter", "submit"
   ]);
+  // Trusted gestures can surface as replaceState() on SPA routes, including
+  // links and custom controls that switch modes without changing the pathname.
   const REPLACE_TO_PUSH_INTENT_KINDS = new Set([
-    "control", "enter", "submit"
+    "anchor", "link", "control", "enter", "submit"
   ]);
 
   function normalizeAddressInput(value, searchEngine = "https://www.google.com/search?q=") {
@@ -269,8 +271,9 @@
       return true;
     }
 
-    // Same-origin, same-path replaceState calls remain telemetry unless they
-    // follow a real Enter, submit, or button-control navigation.
+    // Same-origin, same-path replaceState calls remain background telemetry
+    // unless a fresh trusted navigation gesture explains the SPA query change.
+    // A promoted push updates tab.url for the shell address bar as well.
     if (effectiveMode === "replace" && hasSameOriginAndPath(current, url)) return false;
 
     if (effectiveMode === "push") {

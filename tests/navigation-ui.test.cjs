@@ -780,3 +780,58 @@ test("invalid local navigation entries truncate the forward history branch", () 
   assert.equal(tab.historyIndex, 2);
   assert.equal(tab.localStartPage, true);
 });
+
+
+test("trusted SPA mode-switch gesture promotes same-path replaceState to a history push and address-bar update", () => {
+  const base = "https://www.google.com/search?q=hi&hl=en";
+  const aiMode = "https://www.google.com/search?q=hi&hl=en&udm=50";
+  const tab = { id: 9, url: base, history: [startPageUrl, base], historyIndex: 1 };
+  const listeners = new Map();
+  const aiModeButton = {
+    tagName: "BUTTON",
+    getAttribute(name) { return name === "type" ? "button" : null; }
+  };
+  const frameWindow = {
+    location: { href: base },
+    document: { querySelector: () => null },
+    addEventListener(type, listener) { listeners.set(type, listener); }
+  };
+
+  assert.equal(NavigationUi.installFrameInteractionListeners(frameWindow, tab), true);
+  listeners.get("click")({
+    isTrusted: true,
+    target: aiModeButton,
+    composedPath: () => [aiModeButton]
+  });
+  assert.equal(tab.userNavigationPending, true);
+  assert.equal(tab.userNavigationPendingKind, "control");
+
+  assert.equal(NavigationUi.recordTabHistory(tab, aiMode, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, base, aiMode]);
+  assert.equal(tab.historyIndex, 2);
+  assert.equal(tab.url, aiMode);
+
+  const addressBar = { value: base };
+  assert.equal(NavigationUi.syncTabUrl(tab, tab.url, tab.id, addressBar, {}), true);
+  assert.equal(addressBar.value, aiMode);
+});
+
+test("background same-path replaceState tracking parameters remain ignored without a user gesture", () => {
+  const base = "https://www.google.com/search?q=hi&hl=en";
+  const tracking = base + "&sca_esv=123&sxsrf=456&ved=789&ei=abc&utm_source=test";
+  const tab = { history: [startPageUrl, base], historyIndex: 1, url: base };
+  const history = {
+    replaceState(_state, _title, url) {
+      NavigationUi.recordTabHistory(tab, url, tab.historyMutationMode || "push");
+    },
+    pushState(_state, _title, url) {
+      NavigationUi.recordTabHistory(tab, url, tab.historyMutationMode || "push");
+    }
+  };
+
+  assert.equal(NavigationUi.installHistoryMutationTracking(history, tab), true);
+  history.replaceState(null, "", tracking);
+  assert.deepEqual(tab.history, [startPageUrl, base]);
+  assert.equal(tab.url, base);
+  assert.equal(tab.userNavigationPending, undefined);
+});
