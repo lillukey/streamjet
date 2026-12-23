@@ -1351,6 +1351,8 @@ function createTab(makeActive = true) {
     tab.frame = frame;
 
     frame.frame.addEventListener('load', () => {
+        if (!tabs.includes(tab) || !frame.frame.isConnected) return;
+
         let currentDocument = null;
         let documentUrl = "";
         try {
@@ -1358,22 +1360,19 @@ function createTab(makeActive = true) {
             documentUrl = String(currentDocument?.URL || "");
         } catch {}
 
-        const isLocalDocument = Boolean(
-            tab.localStartPage && documentUrl.startsWith("data:")
-        );
         const documentState = tab.frameDocumentState;
         const isCurrentLoad = navigationUi?.isCurrentTabFrameLoad(
             tab,
             documentState,
             currentDocument
         );
-        const isFallbackLoad = !tab.hasNavigationWatcher &&
-            !isLocalDocument &&
-            Boolean(currentDocument) &&
-            tab.expectedDocumentGeneration === tab.navigationGeneration &&
-            currentDocument !== (tab.navigationSourceDocument || null);
+        const isLocalDocument = Boolean(
+            tab.localStartPage &&
+            documentUrl.startsWith("data:") &&
+            isCurrentLoad
+        );
 
-        if (!isLocalDocument && !isCurrentLoad && !isFallbackLoad) {
+        if (!isLocalDocument && !isCurrentLoad) {
             console.debug("[StreamJet navigation] Ignoring a load event from a superseded frame document.");
             return;
         }
@@ -1387,19 +1386,28 @@ function createTab(makeActive = true) {
             tab.url = "";
             tab.favicon = null;
         } else {
-            // context.client.url is Scramjet's decoded destination URL. It
-            // cannot be confused with the iframe.src requested by a later visit.
-            let loadedUrl = documentState?.url || "";
-            if (!loadedUrl && isFallbackLoad) {
+            // Only use a Scramjet URL bound to this exact Document. If the
+            // Service Worker served a standalone error page, decode its actual
+            // document URL rather than the mutable iframe.src attribute.
+            const hasCurrentDocumentState = navigationUi?.isCurrentTabFrameDocument(
+                tab,
+                documentState,
+                currentDocument
+            );
+            let loadedUrl = hasCurrentDocumentState ? documentState.url : "";
+            if (!loadedUrl && documentUrl) {
                 try {
-                    const loaded = new URL(frame.frame.src);
+                    const loaded = new URL(documentUrl);
                     const framePrefix = new URL(frame.prefix, location.href);
                     if (loaded.pathname.startsWith(framePrefix.pathname)) {
                         const encodedTarget = loaded.pathname.slice(framePrefix.pathname.length);
-                        if (encodedTarget) loadedUrl = decodeURIComponent(encodedTarget) + loaded.search + loaded.hash;
+                        if (encodedTarget) {
+                            loadedUrl = decodeURIComponent(encodedTarget) + loaded.search + loaded.hash;
+                        }
                     }
                 } catch {}
             }
+            if (!loadedUrl) loadedUrl = tab.url || "";
 
             if (loadedUrl) {
                 tab.url = loadedUrl;
@@ -1581,9 +1589,8 @@ function navigateTabHistory(direction) {
 
     clearTimeout(tab.navigationTimeout);
     tab.loadError = false;
-    tab.loading = !navigation.isStartPage;
+    tab.loading = !navigation.isStartPage && !navigation.isSameDocument;
     tab.loadStartTime = tab.loading ? Date.now() : null;
-    // Redirects during traversal replace the selected history entry.
     updateTabsUI();
     updateAddressBar();
     updateHistoryButtons();
@@ -1604,11 +1611,20 @@ function navigateTabHistory(direction) {
         } else {
             tab.localStartPage = false;
             tab.isNewTab = false;
-            startNavigationTimeout(tab);
-            updateLoadingBar(tab, 10);
-            // Direct navigation uses the explicit stack; it does not call
-            // frame.back()/forward(), which may dereference an opaque data: window.
-            tab.frame.go(navigation.url);
+
+            if (navigation.isSameDocument) {
+                // Scramjet's frame.go uses a native fragment navigation here;
+                // there is no new Document or iframe load event to await.
+                tab.loading = false;
+                clearTimeout(tab.navigationTimeout);
+                tab.frame.go(navigation.url);
+            } else {
+                startNavigationTimeout(tab);
+                updateLoadingBar(tab, 10);
+                // Explicit stack traversal avoids touching opaque data: history.
+                tab.frame.go(navigation.url);
+            }
+
             window.StreamJetNavigationUi?.blurAddressBar(document.getElementById("address-bar"));
             if (tab.id === activeTabId) {
                 window.StreamJetNavigationUi?.focusFrame(tab.frame.frame);
@@ -1628,7 +1644,6 @@ function navigateTabHistory(direction) {
     updateHistoryButtons();
     return true;
 }
-
 function updateAddressBar() {
     const bar = document.getElementById("address-bar");
     const tab = getActiveTab();
