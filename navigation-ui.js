@@ -300,7 +300,7 @@
       return true;
     }
 
-    if (effectiveMode === "replace" && hasSameOriginAndPath(current, url)) {
+    if (mode === "replace" && hasSameOriginAndPath(current, url)) {
       // Intermediate fragments and pure tracking-param mutations must not
       // consume a pending click before the page's actual SPA destination arrives.
       if (differsOnlyByHash(current, url) && kind !== "anchor") return false;
