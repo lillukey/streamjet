@@ -745,3 +745,504 @@ test("late URL callbacks cannot move the selected history index away from New Ta
   assert.equal(tab.localStartPage, true);
   assert.equal(NavigationUi.getTabHistoryState(tab).canGoForward, true);
 });
+
+
+test("address normalization resolves searches and bare domains before URL validation", () => {
+  assert.deepEqual(NavigationUi.normalizeAddressInput("poki.com"), {
+    valid: true, url: "https://poki.com/"
+  });
+  assert.equal(NavigationUi.normalizeAddressInput("hello world").url,
+    "https://www.google.com/search?q=hello%20world");
+  assert.equal(NavigationUi.normalizeAddressInput("hello", "https://search.brave.com/search?q=").url,
+    "https://search.brave.com/search?q=hello");
+  assert.equal(NavigationUi.normalizeAddressInput("https://[invalid").valid, false);
+  assert.equal(NavigationUi.normalizeAddressInput("javascript:alert(1)").valid, false);
+});
+
+test("rapid reload clicks are debounced until the current reload finishes", () => {
+  const tab = {};
+  assert.equal(NavigationUi.beginTabReload(tab, 1000), true);
+  assert.equal(NavigationUi.beginTabReload(tab, 1100), false);
+  assert.equal(NavigationUi.finishTabReload(tab), true);
+  assert.equal(NavigationUi.beginTabReload(tab, 1500), false, "the post-load debounce remains active");
+  assert.equal(NavigationUi.beginTabReload(tab, 2000), true);
+  assert.equal(NavigationUi.finishTabReload(tab), true);
+});
+
+test("invalid local navigation entries truncate the forward history branch", () => {
+  const tab = {
+    history: ["https://a.example/", "https://b.example/", "https://c.example/"],
+    historyIndex: 1
+  };
+  const dataUrl = "data:text/html,invalid";
+  assert.equal(NavigationUi.recordLocalNavigation(tab, dataUrl), true);
+  assert.deepEqual(tab.history, ["https://a.example/", "https://b.example/", dataUrl]);
+  assert.equal(tab.historyIndex, 2);
+  assert.equal(tab.localStartPage, true);
+});
+
+
+test("trusted SPA mode-switch gesture promotes same-path replaceState to a history push and address-bar update", () => {
+  const base = "https://www.google.com/search?q=hi&hl=en";
+  const aiMode = "https://www.google.com/search?q=hi&hl=en&udm=50";
+  const tab = { id: 9, url: base, history: [startPageUrl, base], historyIndex: 1 };
+  const listeners = new Map();
+  const aiModeButton = {
+    tagName: "BUTTON",
+    getAttribute(name) { return name === "type" ? "button" : null; }
+  };
+  const frameWindow = {
+    location: { href: base },
+    document: { querySelector: () => null },
+    addEventListener(type, listener) { listeners.set(type, listener); }
+  };
+
+  assert.equal(NavigationUi.installFrameInteractionListeners(frameWindow, tab), true);
+  listeners.get("click")({
+    isTrusted: true,
+    target: aiModeButton,
+    composedPath: () => [aiModeButton]
+  });
+  assert.equal(tab.userNavigationPending, true);
+  assert.equal(tab.userNavigationPendingKind, "control");
+
+  assert.equal(NavigationUi.recordTabHistory(tab, aiMode, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, base, aiMode]);
+  assert.equal(tab.historyIndex, 2);
+  assert.equal(tab.url, aiMode);
+
+  const addressBar = { value: base };
+  assert.equal(NavigationUi.syncTabUrl(tab, tab.url, tab.id, addressBar, {}), true);
+  assert.equal(addressBar.value, aiMode);
+});
+
+test("background same-path replaceState tracking parameters remain ignored without a user gesture", () => {
+  const base = "https://www.google.com/search?q=hi&hl=en";
+  const tracking = base + "&sca_esv=123&sxsrf=456&ved=789&ei=abc&utm_source=test";
+  const tab = { history: [startPageUrl, base], historyIndex: 1, url: base };
+  const history = {
+    replaceState(_state, _title, url) {
+      NavigationUi.recordTabHistory(tab, url, tab.historyMutationMode || "push");
+    },
+    pushState(_state, _title, url) {
+      NavigationUi.recordTabHistory(tab, url, tab.historyMutationMode || "push");
+    }
+  };
+
+  assert.equal(NavigationUi.installHistoryMutationTracking(history, tab), true);
+  history.replaceState(null, "", tracking);
+  assert.deepEqual(tab.history, [startPageUrl, base]);
+  assert.equal(tab.url, base);
+  assert.equal(tab.userNavigationPending, undefined);
+});
+
+
+test("trusted custom SPA tab gesture promotes same-path replaceState even without button or link semantics", () => {
+  const base = "https://www.google.com/search?q=hi&hl=en";
+  const mode = "https://www.google.com/search?q=hi&hl=en&udm=50";
+  const tab = { history: [startPageUrl, base], historyIndex: 1, url: base };
+  const listeners = new Map();
+  const customTab = {
+    tagName: "DIV",
+    getAttribute(name) { return name === "role" ? "tab" : null; }
+  };
+  const frameWindow = {
+    location: { href: base },
+    document: { querySelector: () => null },
+    addEventListener(type, listener) { listeners.set(type, listener); }
+  };
+
+  NavigationUi.installFrameInteractionListeners(frameWindow, tab);
+  listeners.get("click")({
+    isTrusted: true,
+    target: customTab,
+    composedPath: () => [customTab]
+  });
+  assert.equal(tab.userNavigationPending, true);
+  assert.equal(tab.userNavigationPendingKind, "interaction");
+
+  assert.equal(NavigationUi.recordTabHistory(tab, mode, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, base, mode]);
+  assert.equal(tab.url, mode);
+});
+
+
+test("Google All, Images, and Videos result modes each get a Back/Forward history entry", () => {
+  const all = "https://www.google.com/search?q=hi&hl=en";
+  const images = "https://www.google.com/search?q=hi&hl=en&udm=2";
+  const videos = "https://www.google.com/search?q=hi&hl=en&udm=7";
+  const tab = { history: [startPageUrl, all], historyIndex: 1, url: all };
+
+  // Google may update result-mode URLs with replaceState instead of a
+  // conventional link navigation. The visible filter change is still a visit.
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  const imagesWithTracking = "https://www.google.com/search?q=hi&hl=en&udm=2&sca_esv=123&ved=456";
+  assert.equal(NavigationUi.recordTabHistory(tab, imagesWithTracking, "replace"), false);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, all, images, videos]);
+  assert.equal(tab.historyIndex, 3);
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, images);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, all);
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, images);
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, videos);
+  assert.deepEqual(tab.history, [startPageUrl, all, images, videos]);
+});
+
+test("Google legacy tbm filter switches are also distinct result-mode visits", () => {
+  const all = "https://www.google.com/search?q=hi&hl=en";
+  const images = "https://www.google.com/search?q=hi&hl=en&tbm=isch";
+  const videos = "https://www.google.com/search?q=hi&hl=en&tbm=vid";
+  const tab = { history: [startPageUrl, all], historyIndex: 1, url: all };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, all, images, videos]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, images);
+});
+
+test("Google search query changes are not mistaken for result-mode switches", () => {
+  const first = "https://www.google.com/search?q=hi&hl=en";
+  const second = "https://www.google.com/search?q=hello&hl=en";
+  const tab = { history: [startPageUrl, first], historyIndex: 1, url: first };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, second, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, first]);
+});
+
+
+test("Google mode URLs that omit q retain the search term across All, Images, Videos, and AI Mode", () => {
+  const all = "https://www.google.com/search?q=hi&hl=en";
+  const images = "https://www.google.com/search?hl=en&udm=2";
+  const videos = "https://www.google.com/search?hl=en&udm=vids";
+  const ai = "https://www.google.com/search?hl=en&udm=50";
+  const tab = { history: [startPageUrl, all], historyIndex: 1, url: all };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(tab.history[2], "https://www.google.com/search?hl=en&udm=2&q=hi");
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.equal(tab.history[3], "https://www.google.com/search?hl=en&udm=vids&q=hi");
+  assert.equal(NavigationUi.recordTabHistory(tab, ai, "replace"), true);
+  assert.equal(tab.history[4], "https://www.google.com/search?hl=en&udm=50&q=hi");
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, tab.history[3]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, tab.history[2]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, all);
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, tab.history[2]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, tab.history[3]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, tab.history[4]);
+});
+
+test("Google numeric and named aliases for the same mode do not create duplicate entries", () => {
+  const numeric = "https://www.google.com/search?q=hi&udm=7";
+  const named = "https://www.google.com/search?q=hi&udm=vids";
+  const tab = { history: [startPageUrl, numeric], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, named, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, numeric]);
+});
+
+test("Google mode switch preserves tracking parameters but does not record tracking-only updates", () => {
+  const all = "https://www.google.com/search?q=hi";
+  const images = "https://www.google.com/search?q=hi&udm=2&sca_esv=123&ved=456";
+  const trackedImages = images + "&ei=abc&utm_source=test";
+  const tab = { history: [startPageUrl, all], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, trackedImages, "replace"), false);
+  assert.equal(tab.history.length, 3);
+});
+
+test("Google filter transition with a different query is not merged into the previous search", () => {
+  const all = "https://www.google.com/search?q=hi";
+  const otherQuery = "https://www.google.com/search?q=hello&udm=2";
+  const tab = { history: [startPageUrl, all], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, otherQuery, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, all]);
+});
+
+test("Bing web, image, and video result paths are separate history entries", () => {
+  const web = "https://www.bing.com/search?q=hi";
+  const images = "https://www.bing.com/images/search?q=hi";
+  const videos = "https://www.bing.com/videos/search?q=hi";
+  const tab = { history: [startPageUrl, web], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, web, images, videos]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, images);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, web);
+});
+
+test("DuckDuckGo ia/iax vertical changes create separate entries", () => {
+  const web = "https://duckduckgo.com/?q=hi";
+  const images = "https://duckduckgo.com/?q=hi&ia=images&iax=images";
+  const videos = "https://duckduckgo.com/?q=hi&ia=videos&iax=videos";
+  const tab = { history: [startPageUrl, web], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, web, images, videos]);
+  assert.equal(NavigationUi.moveTabHistory(tab, "back").url, images);
+});
+
+test("Brave and Ecosia vertical paths are distinct result-mode visits", () => {
+  const cases = [
+    {
+      web: "https://search.brave.com/search?q=hi",
+      images: "https://search.brave.com/images?q=hi",
+      videos: "https://search.brave.com/videos?q=hi"
+    },
+    {
+      web: "https://www.ecosia.org/search?q=hi",
+      images: "https://www.ecosia.org/images?q=hi",
+      videos: "https://www.ecosia.org/videos?q=hi"
+    }
+  ];
+
+  for (const urls of cases) {
+    const tab = { history: [startPageUrl, urls.web], historyIndex: 1 };
+    assert.equal(NavigationUi.recordTabHistory(tab, urls.images, "replace"), true);
+    assert.equal(NavigationUi.recordTabHistory(tab, urls.videos, "replace"), true);
+    assert.deepEqual(tab.history, [startPageUrl, urls.web, urls.images, urls.videos]);
+    assert.equal(NavigationUi.moveTabHistory(tab, "back").url, urls.images);
+  }
+});
+
+test("Yahoo image and video subdomains create separate entries", () => {
+  const web = "https://search.yahoo.com/search?p=hi";
+  const images = "https://images.search.yahoo.com/search/images?p=hi";
+  const videos = "https://video.search.yahoo.com/search/video?p=hi";
+  const tab = { history: [startPageUrl, web], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, web, images, videos]);
+});
+
+test("Qwant t parameter vertical changes create separate entries", () => {
+  const web = "https://www.qwant.com/?q=hi&t=web";
+  const images = "https://www.qwant.com/?q=hi&t=images";
+  const videos = "https://www.qwant.com/?q=hi&t=videos";
+  const tab = { history: [startPageUrl, web], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, images, "replace"), true);
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, web, images, videos]);
+});
+
+test("unrecognized hosts and unrelated route changes are not treated as search mode switches", () => {
+  const current = "https://notgoogle.com/search?q=hi";
+  const destination = "https://notgoogle.com/search?q=hi&udm=2";
+  const tab = { history: [startPageUrl, current], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, destination, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, current]);
+});
+
+test("a search-mode selection after Back truncates the previous Forward branch", () => {
+  const web = "https://www.bing.com/search?q=hi";
+  const images = "https://www.bing.com/images/search?q=hi";
+  const videos = "https://www.bing.com/videos/search?q=hi";
+  const oldForward = "https://www.bing.com/news/search?q=hi";
+  const tab = { history: [startPageUrl, web, images, oldForward], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, web, videos]);
+  assert.equal(tab.historyIndex, 2);
+});
+
+
+test("search result paths tolerate trailing slashes and regional Google domains", () => {
+  const bingWeb = "https://www.bing.com/search/?q=hi";
+  const bingImages = "https://www.bing.com/images/search/?q=hi";
+  const tab = { history: [startPageUrl, bingWeb], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, bingImages, "replace"), true);
+  assert.deepEqual(tab.history, [startPageUrl, bingWeb, bingImages]);
+
+  const googleWeb = "https://www.google.co.uk/search?q=hi";
+  const googleVideos = "https://www.google.co.uk/search?udm=vids";
+  const googleTab = { history: [startPageUrl, googleWeb], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(googleTab, googleVideos, "replace"), true);
+  assert.equal(googleTab.history[2], "https://www.google.co.uk/search?udm=vids&q=hi");
+});
+
+test("a result-mode URL with an explicitly empty query does not inherit an old query", () => {
+  const web = "https://www.google.com/search?q=hi";
+  const emptyImages = "https://www.google.com/search?q=&udm=2";
+  const tab = { history: [startPageUrl, web], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, emptyImages, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, web]);
+});
+
+test("result-mode URLs without a known prior query are not grouped", () => {
+  const images = "https://www.google.com/search?udm=2";
+  const videos = "https://www.google.com/search?udm=vids";
+  const tab = { history: [startPageUrl, images], historyIndex: 1 };
+
+  assert.equal(NavigationUi.recordTabHistory(tab, videos, "replace"), false);
+  assert.deepEqual(tab.history, [startPageUrl, images]);
+});
+
+
+test("parent navigation generations invalidate callbacks from the previous document", () => {
+  const docA = {};
+  const docB = {};
+  const tab = { history: [startPageUrl, "https://example.com/a"], historyIndex: 1 };
+
+  const firstGeneration = NavigationUi.beginTabNavigation(tab);
+  const stateA = NavigationUi.bindTabFrameDocument(tab, docA, docA, "https://example.com/a");
+  assert.equal(stateA.generation, firstGeneration);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, stateA, docA), true);
+
+  const secondGeneration = NavigationUi.beginTabNavigation(tab);
+  assert.ok(secondGeneration > firstGeneration);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, stateA, docA), false);
+
+  const stateB = NavigationUi.bindTabFrameDocument(tab, docB, docB, "https://example.com/b");
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, stateB, docB), true);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, stateA, docA), false);
+});
+
+test("a delayed init callback cannot replace the state for the current frame document", () => {
+  const oldDocument = {};
+  const currentDocument = {};
+  const tab = { navigationGeneration: 4 };
+
+  const currentState = NavigationUi.bindTabFrameDocument(
+    tab, currentDocument, currentDocument, "https://example.com/current"
+  );
+  assert.ok(currentState);
+
+  const staleState = NavigationUi.bindTabFrameDocument(
+    tab, oldDocument, currentDocument, "https://example.com/old"
+  );
+  assert.equal(staleState, null);
+  assert.equal(tab.frameDocumentState, currentState);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, currentState, currentDocument), true);
+});
+
+test("a user navigation intent preserves callbacks from its own document but rejects its delayed load event", () => {
+  const doc = {};
+  const tab = {};
+  const state = NavigationUi.bindTabFrameDocument(tab, doc, doc, "https://example.com/start");
+
+  const generation = NavigationUi.beginTabNavigation(tab, { preserveCurrentDocument: true });
+  assert.equal(state.generation, generation);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, state, doc), true);
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, state, doc), false);
+
+  const nextDocument = {};
+  const nextState = NavigationUi.bindTabFrameDocument(
+    tab, nextDocument, nextDocument, "https://example.com/next"
+  );
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, nextState, nextDocument), true);
+});
+
+test("same-document hash Back/Forward preserves its document generation", () => {
+  const base = "https://example.com/article";
+  const hash = "https://example.com/article#section";
+  const doc = {};
+  const tab = { history: [startPageUrl, base, hash], historyIndex: 2 };
+  const state = NavigationUi.bindTabFrameDocument(tab, doc, doc, hash);
+
+  const back = NavigationUi.moveTabHistory(tab, "back");
+  assert.equal(back.url, base);
+  assert.equal(back.isSameDocument, true);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, state, doc), true);
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, state, doc), true);
+});
+
+test("rapid Forward clicks invalidate each superseded document and retain only the final Document", () => {
+  const all = "https://www.google.com/search?q=hi";
+  const images = "https://www.google.com/search?q=hi&udm=2";
+  const videos = "https://www.google.com/search?q=hi&udm=vids";
+  const ai = "https://www.google.com/search?q=hi&udm=50";
+  const docs = [{}, {}, {}, {}];
+  const tab = { history: [startPageUrl, all, images, videos, ai], historyIndex: 1 };
+  const allState = NavigationUi.bindTabFrameDocument(tab, docs[0], docs[0], all);
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, images);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, allState, docs[0]), false);
+  const imagesState = NavigationUi.bindTabFrameDocument(tab, docs[1], docs[1], images);
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, videos);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, imagesState, docs[1]), false);
+  const videosState = NavigationUi.bindTabFrameDocument(tab, docs[2], docs[2], videos);
+
+  assert.equal(NavigationUi.moveTabHistory(tab, "forward").url, ai);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, videosState, docs[2]), false);
+  const aiState = NavigationUi.bindTabFrameDocument(tab, docs[3], docs[3], ai);
+
+  assert.equal(tab.historyIndex, 4);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, aiState, docs[3]), true);
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, aiState, docs[3]), true);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, allState, docs[0]), false);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, imagesState, docs[1]), false);
+  assert.equal(NavigationUi.isCurrentTabFrameDocument(tab, videosState, docs[2]), false);
+});
+
+test("a stale load event from the outgoing document cannot finish a newer navigation", () => {
+  const oldDocument = {};
+  const newDocument = {};
+  const tab = {};
+  const oldState = NavigationUi.bindTabFrameDocument(
+    tab, oldDocument, oldDocument, "https://example.com/old"
+  );
+
+  NavigationUi.beginTabNavigation(tab);
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, oldState, oldDocument), false);
+
+  const newState = NavigationUi.bindTabFrameDocument(
+    tab, newDocument, newDocument, "https://example.com/new"
+  );
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, newState, newDocument), true);
+  assert.equal(NavigationUi.completeTabFrameNavigation(tab, newDocument), true);
+  assert.equal(tab.navigationSourceDocument, null);
+  assert.equal(NavigationUi.isCurrentTabFrameLoad(tab, newState, newDocument), true);
+});
+
+test("frame interaction callback is limited to actionable same-tab intents", () => {
+  const listeners = new Map();
+  const tab = {};
+  let navigationIntents = 0;
+  const frameWindow = {
+    location: { href: "https://example.com/start" },
+    addEventListener(type, listener) { listeners.set(type, listener); }
+  };
+  const anchor = {
+    tagName: "A",
+    getAttribute(name) { return name === "href" ? "/next" : null; }
+  };
+  const blankAnchor = {
+    tagName: "A",
+    getAttribute(name) {
+      if (name === "href") return "/new-tab";
+      if (name === "target") return "_blank";
+      return null;
+    }
+  };
+
+  NavigationUi.installFrameInteractionListeners(frameWindow, tab, () => navigationIntents++);
+  listeners.get("click")({
+    isTrusted: true, target: anchor, composedPath: () => [anchor]
+  });
+  assert.equal(navigationIntents, 1);
+
+  listeners.get("click")({
+    isTrusted: true, target: blankAnchor, composedPath: () => [blankAnchor]
+  });
+  assert.equal(navigationIntents, 1);
+
+  const nonNavigationTarget = { tagName: "DIV", getAttribute: () => null };
+  listeners.get("click")({
+    isTrusted: true,
+    target: nonNavigationTarget,
+    composedPath: () => [nonNavigationTarget]
+  });
+  assert.equal(navigationIntents, 1);
+});

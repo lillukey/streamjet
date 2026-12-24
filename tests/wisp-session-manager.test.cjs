@@ -44,10 +44,10 @@ function makeFactory(buildClient) {
     return { MockClient, instances };
 }
 
-test("curl error 35 recreates the Libcurl client before the next request retry", async () => {
+test("destination curl error 35 does not rotate the shared session and later requests recover", async () => {
     const { MockClient, instances } = makeFactory(index => makeClient({
         request() {
-            if (index === 0) {
+            if (index === 0 && this.requestCalls === 1) {
                 const error = new TypeError("Request failed with error code 35: SSL connect error");
                 error.code = 35;
                 throw error;
@@ -63,11 +63,11 @@ test("curl error 35 recreates the Libcurl client before the next request retry",
         rotating.request(new URL("https://cdn.example/asset"), "GET", null, [], undefined),
         /error code 35/
     );
-    assert.equal(rotating.generation, 1);
-    assert.equal(instances.length, 2);
+    assert.equal(rotating.generation, 0);
+    assert.equal(instances.length, 1);
 
     const response = await rotating.request(new URL("https://cdn.example/asset"), "GET", null, [], undefined);
-    assert.deepEqual(response, { ok: true, generation: 1 });
+    assert.deepEqual(response, { ok: true, generation: 0 });
     assert.equal(rotating.client.options.wisp, "wss://wisp.example/");
 });
 
@@ -87,7 +87,8 @@ test("nested transient curl errors are classified for reconnect", () => {
         cause: Object.assign(new Error("temporary network error"), { code: 56 })
     });
     assert.equal(isSessionRotationError(error), true);
-    assert.equal(isSessionRotationError({ code: 35 }), true);
+    assert.equal(isSessionRotationError({ code: 35 }), false);
+    assert.equal(isSessionRotationError(new TypeError("SSL connect error")), false);
 });
 
 test("simultaneous failed requests share one client recreation", async () => {
@@ -163,12 +164,13 @@ test("a non-transient request error leaves the active client untouched", async (
     assert.equal(rotating.generation, 0);
 });
 
-test("TypeError messages without .code classify curl 28, 35, 52, and 56", () => {
-    for (const code of [28, 35, 52, 56]) {
+test("TypeError messages without .code classify curl 28, 52, and 56 but exclude 35", () => {
+    for (const code of [28, 52, 56]) {
         const error = new TypeError("Request failed with error code " + code + ": transport failure");
         assert.equal(Object.hasOwn(error, "code"), false);
         assert.equal(isSessionRotationError(error), true, "curl error " + code);
     }
+    assert.equal(isSessionRotationError(new TypeError("Request failed with error code 35: SSL connect error")), false);
     assert.equal(isSessionRotationError(new TypeError("Timeout was reached")), true);
     assert.equal(isSessionRotationError(new TypeError("Empty reply from server")), true);
 });
@@ -239,4 +241,40 @@ test("retired HTTPSession closes only after in-flight response bodies drain", as
     });
     assert.equal((await reader.read()).done, true);
     assert.equal(oldSessionCloseCalls, 1, "session closes after the final response body completes");
+});
+
+
+test("a failed replacement is retried before the old HTTPSession is reused", async () => {
+    const { MockClient, instances } = makeFactory(index => {
+        const client = makeClient();
+        if (index === 1) {
+            client.init = async function () {
+                this.initCalls++;
+                throw new Error("replacement session initialization failed");
+            };
+        }
+        if (index === 0) {
+            client.request = async function () {
+                this.requestCalls++;
+                const error = new TypeError("Request failed with error code 28: timeout");
+                error.code = 28;
+                throw error;
+            };
+        }
+        return client;
+    });
+    const first = new MockClient({ wisp: "wss://wisp.example/" });
+    const rotating = new RotatingWispClient(first, "wss://wisp.example/", MockClient);
+    await rotating.init();
+    await assert.rejects(
+        rotating.request(new URL("https://target.example/"), "GET", null, [], undefined),
+        /error code 28/
+    );
+    assert.equal(rotating.rotationRequired, true);
+    assert.equal(rotating.ready, false);
+
+    const response = await rotating.request(new URL("https://search.example/"), "GET", null, [], undefined);
+    assert.deepEqual(response, { ok: true, generation: 1 });
+    assert.equal(rotating.rotationRequired, false);
+    assert.equal(instances.length, 3);
 });

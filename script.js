@@ -31,7 +31,7 @@ const LIBCURL_MODULE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcur
 const SCRAMJET_CORE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.js";
 const SCRAMJET_WASM_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.wasm";
 const SCRAMJET_INJECT_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist/controller.inject.js";
-const SERVICE_WORKER_SCRIPT = "sw.js?v=20261220-wisp-session-rotation01";
+const SERVICE_WORKER_SCRIPT = "sw.js?v=20261222-navigation-error-intercept02";
 
 // Destination routing decisions survive transport recreation and page reloads.
 // Cache is hostname-based because the same host generally has the same relay reachability.
@@ -1011,9 +1011,20 @@ async function initializeBrowser() {
     elements.reloadBtn.onclick = () => {
         const tab = getActiveTab();
         if (!tab?.frame || typeof tab.frame.reload !== "function") return;
+        if (!window.StreamJetNavigationUi?.beginTabReload(tab)) return;
+        window.StreamJetNavigationUi?.beginTabNavigation(tab);
+        tab.reloadGuardTimer = setTimeout(() => {
+            window.StreamJetNavigationUi?.finishTabReload(tab);
+        }, 15000);
         tab.loading = true;
         startNavigationTimeout(tab);
-        tab.frame.reload();
+        try {
+            tab.frame.reload();
+        } catch (error) {
+            window.StreamJetNavigationUi?.finishTabReload(tab);
+            tab.loading = false;
+            notify("error", "Reload failed", String(error?.message || error));
+        }
     };
     elements.homeBtn.onclick = () => window.location.assign(getBasePath());
     document.getElementById('devtools-btn').onclick = toggleDevTools;
@@ -1160,13 +1171,22 @@ async function loadNewTabDocument(tab, frame) {
     }
 }
 
-function updateTabUrlFromFrame(tab, url, historyAction = "push") {
+function updateTabUrlFromFrame(tab, url, historyAction = "push", documentState = null) {
     const navigationUi = window.StreamJetNavigationUi;
-    if (!navigationUi || !tab) return false;
+    if (!navigationUi || !tab || !tabs.includes(tab)) return false;
 
-    // Ignore late Scramjet URL callbacks from the remote page being left.
-    // The start-page iframe is opaque (data:), so its explicit stack entry is
-    // authoritative until a new user navigation starts.
+    // A Scramjet client belongs to one Document. Ignore callbacks once that
+    // Document has been replaced or a newer parent-controlled navigation began.
+    if (documentState) {
+        let currentDocument = null;
+        try { currentDocument = tab.frame?.frame?.contentDocument || null; } catch {}
+        if (!navigationUi.isCurrentTabFrameDocument(tab, documentState, currentDocument)) {
+            return false;
+        }
+    }
+
+    // The start-page iframe is opaque (data:), so its explicit history entry
+    // remains authoritative until a new user navigation starts.
     if (navigationUi.shouldIgnoreFrameUrlUpdate?.(tab, url)) return false;
 
     const addressBar = document.getElementById("address-bar");
@@ -1188,12 +1208,15 @@ function updateTabUrlFromFrame(tab, url, historyAction = "push") {
         addressBar,
         activeElement
     );
+    if (documentState) documentState.url = tab.url;
 
     updateTabsUI();
     updateHistoryButtons();
     return true;
 }
 function createTab(makeActive = true) {
+    const navigationUi = window.StreamJetNavigationUi;
+
     // Capture a tab record before its frame starts loading so URL callbacks
     // always update the correct tab, including background tabs.
     const tab = {
@@ -1211,6 +1234,12 @@ function createTab(makeActive = true) {
         startPageUrl: null,
         historyMutationMode: null,
         userNavigationPending: false,
+        navigationGeneration: 0,
+        expectedDocumentGeneration: 0,
+        navigationSourceDocument: null,
+        navigationExpectedDocumentChange: true,
+        frameDocumentState: null,
+        lastLoadedDocument: null,
         history: ["data:"],
         historyIndex: 0
     };
@@ -1228,21 +1257,51 @@ function createTab(makeActive = true) {
 
             install(frameInstance) {
                 this.tap(frameInstance.hooks.init.post, context => {
-                    const navigationUi = window.StreamJetNavigationUi;
+                    const onNavigationIntent = () => {
+                        const state = tab.frameDocumentState;
+                        let currentDocument = null;
+                        try { currentDocument = frameInstance.element.contentDocument || null; } catch {}
+                        if (navigationUi?.isCurrentTabFrameDocument(tab, state, currentDocument)) {
+                            // Keep this document's own callbacks valid while it
+                            // navigates, but invalidate callbacks from older documents.
+                            navigationUi.beginTabNavigation(tab, { preserveCurrentDocument: true });
+                        }
+                    };
 
-                    // init.post also runs for child subcontexts. Capture trusted
-                    // navigation gestures and form submissions before page handlers
-                    // initiate navigation; classify other input as non-navigating.
-                    navigationUi?.installFrameInteractionListeners(context.window, tab);
-                    if (!context.isTopLevel) return;
+                    if (!context.isTopLevel) {
+                        // Child-frame input must not advance the top-level
+                        // document generation; its own navigation is isolated.
+                        navigationUi?.installFrameInteractionListeners(context.window, tab);
+                        return;
+                    }
 
-                    // Scramjet reports both History API methods as type=history.
-                    // Wrap each method so the lifecycle callback can distinguish
-                    // pushState (new entry) from replaceState (current entry).
+                    let currentDocument = null;
+                    try { currentDocument = frameInstance.element.contentDocument || null; } catch {}
+                    const documentState = navigationUi?.bindTabFrameDocument(
+                        tab,
+                        context.window.document,
+                        currentDocument,
+                        context.client.url.href
+                    );
+                    if (!documentState) {
+                        console.debug("[StreamJet navigation] Ignoring an init callback for a superseded frame document.");
+                        return;
+                    }
+
+                    navigationUi?.installFrameInteractionListeners(
+                        context.window,
+                        tab,
+                        onNavigationIntent
+                    );
                     navigationUi?.installHistoryMutationTracking(context.window.history, tab);
 
                     const notify = (url, action = "push") => {
-                        updateTabUrlFromFrame(tab, url || context.client.url.href, action);
+                        updateTabUrlFromFrame(
+                            tab,
+                            url || context.client.url.href,
+                            action,
+                            documentState
+                        );
                     };
 
                     notify(context.client.url.href, "sync");
@@ -1261,8 +1320,6 @@ function createTab(makeActive = true) {
                     );
                     context.window.addEventListener(
                         "hashchange",
-                        // A trusted same-document anchor click is a genuine
-                        // navigation; programmatic hash changes remain replace-only.
                         () => notify(context.client.url.href, "navigate"),
                         { capture: true }
                     );
@@ -1290,34 +1347,79 @@ function createTab(makeActive = true) {
     tab.frame = frame;
 
     frame.frame.addEventListener('load', () => {
-        // Local start pages stay outside Scramjet's rewritten remote-URL space.
-        if (tab.localStartPage && frame.frame.src.startsWith("data:text/html;base64,")) {
-            tab.startPageUrl = frame.frame.src;
-            window.StreamJetNavigationUi?.setStartPageHistoryEntry(tab, frame.frame.src);
+        if (!tabs.includes(tab) || !frame.frame.isConnected) return;
+
+        let currentDocument = null;
+        let documentUrl = "";
+        try {
+            currentDocument = frame.frame.contentDocument || null;
+            documentUrl = String(currentDocument?.URL || "");
+        } catch {}
+
+        const documentState = tab.frameDocumentState;
+        const isCurrentLoad = navigationUi?.isCurrentTabFrameLoad(
+            tab,
+            documentState,
+            currentDocument
+        );
+        const isLocalDocument = Boolean(
+            tab.localStartPage &&
+            documentUrl.startsWith("data:") &&
+            isCurrentLoad
+        );
+
+        if (!isLocalDocument && !isCurrentLoad) {
+            console.debug("[StreamJet navigation] Ignoring a load event from a superseded frame document.");
+            return;
+        }
+
+        navigationUi?.finishTabReload(tab);
+        if (isLocalDocument) {
+            tab.startPageUrl = documentUrl;
+            navigationUi?.setStartPageHistoryEntry(tab, documentUrl);
             tab.isNewTab = true;
             tab.title = "New Tab";
             tab.url = "";
             tab.favicon = null;
-        } else if (!tab.localStartPage) {
-            // New Scramjet Frame instances expose their rewritten destination in element.src.
-            try {
-                const loaded = new URL(frame.frame.src);
-                const framePrefix = new URL(frame.prefix, location.href);
-                if (loaded.pathname.startsWith(framePrefix.pathname)) {
-                    const encodedTarget = loaded.pathname.slice(framePrefix.pathname.length);
-                    if (encodedTarget) {
-                        tab.url = decodeURIComponent(encodedTarget) + loaded.search + loaded.hash;
-                        const destination = new URL(tab.url);
-                        tab.title = destination.hostname;
-                        tab.favicon = `https://www.google.com/s2/favicons?domain=${destination.hostname}&sz=32`;
+        } else {
+            // Only use a Scramjet URL bound to this exact Document. If the
+            // Service Worker served a standalone error page, decode its actual
+            // document URL rather than the mutable iframe.src attribute.
+            const hasCurrentDocumentState = navigationUi?.isCurrentTabFrameDocument(
+                tab,
+                documentState,
+                currentDocument
+            );
+            let loadedUrl = hasCurrentDocumentState ? documentState.url : "";
+            if (!loadedUrl && documentUrl) {
+                try {
+                    const loaded = new URL(documentUrl);
+                    const framePrefix = new URL(frame.prefix, location.href);
+                    if (loaded.pathname.startsWith(framePrefix.pathname)) {
+                        const encodedTarget = loaded.pathname.slice(framePrefix.pathname.length);
+                        if (encodedTarget) {
+                            loadedUrl = decodeURIComponent(encodedTarget) + loaded.search + loaded.hash;
+                        }
                     }
-                }
-            } catch {}
+                } catch {}
+            }
+            if (!loadedUrl) loadedUrl = tab.url || "";
+
+            if (loadedUrl) {
+                tab.url = loadedUrl;
+                try {
+                    const destination = new URL(loadedUrl);
+                    tab.title = destination.hostname;
+                    tab.favicon = `https://www.google.com/s2/favicons?domain=${destination.hostname}&sz=32`;
+                } catch {}
+                navigationUi?.recordTabHistory(tab, loadedUrl, "replace");
+            }
         }
 
         tab.loading = false;
         tab.loadError = false;
         clearTimeout(tab.navigationTimeout);
+        navigationUi?.completeTabFrameNavigation(tab, currentDocument);
 
         if (tab.id === activeTabId) {
             showIframeLoading(false);
@@ -1327,9 +1429,9 @@ function createTab(makeActive = true) {
 
         if (!tab.localStartPage) {
             try {
-                const title = frame.frame.contentWindow.document.title;
+                const title = currentDocument?.title || frame.frame.contentWindow.document.title;
                 if (title) tab.title = title;
-            } catch { }
+            } catch {}
 
             try {
                 const frameLocation = frame.frame.contentWindow.location;
@@ -1341,15 +1443,10 @@ function createTab(makeActive = true) {
                     tab.favicon = null;
                 }
             } catch {
-                // Cross-origin and data: frame locations are opaque to the shell.
                 tab.isNewTab = false;
             }
         }
 
-        if (!tab.localStartPage && tab.url) {
-            // The load's final URL belongs to the selected navigation slot.
-            navigationUi?.recordTabHistory(tab, tab.url, "replace");
-        }
         updateTabsUI();
         updateAddressBar();
         updateLoadingBar(tab, 100);
@@ -1410,6 +1507,7 @@ function closeTab(tabId) {
     if (idx === -1) return;
 
     const tab = tabs[idx];
+    window.StreamJetNavigationUi?.beginTabNavigation(tab);
     clearTimeout(tab.navigationTimeout);
 
     if (tab.frame?.frame) {
@@ -1487,9 +1585,8 @@ function navigateTabHistory(direction) {
 
     clearTimeout(tab.navigationTimeout);
     tab.loadError = false;
-    tab.loading = !navigation.isStartPage;
+    tab.loading = !navigation.isStartPage && !navigation.isSameDocument;
     tab.loadStartTime = tab.loading ? Date.now() : null;
-    // Redirects during traversal replace the selected history entry.
     updateTabsUI();
     updateAddressBar();
     updateHistoryButtons();
@@ -1510,11 +1607,20 @@ function navigateTabHistory(direction) {
         } else {
             tab.localStartPage = false;
             tab.isNewTab = false;
-            startNavigationTimeout(tab);
-            updateLoadingBar(tab, 10);
-            // Direct navigation uses the explicit stack; it does not call
-            // frame.back()/forward(), which may dereference an opaque data: window.
-            tab.frame.go(navigation.url);
+
+            if (navigation.isSameDocument) {
+                // Scramjet's frame.go uses a native fragment navigation here;
+                // there is no new Document or iframe load event to await.
+                tab.loading = false;
+                clearTimeout(tab.navigationTimeout);
+                tab.frame.go(navigation.url);
+            } else {
+                startNavigationTimeout(tab);
+                updateLoadingBar(tab, 10);
+                // Explicit stack traversal avoids touching opaque data: history.
+                tab.frame.go(navigation.url);
+            }
+
             window.StreamJetNavigationUi?.blurAddressBar(document.getElementById("address-bar"));
             if (tab.id === activeTabId) {
                 window.StreamJetNavigationUi?.focusFrame(tab.frame.frame);
@@ -1534,7 +1640,6 @@ function navigateTabHistory(direction) {
     updateHistoryButtons();
     return true;
 }
-
 function updateAddressBar() {
     const bar = document.getElementById("address-bar");
     const tab = getActiveTab();
@@ -1576,23 +1681,31 @@ function handleSubmit(url) {
         return;
     }
 
-    let input = rawValue;
-
-    // Ignore a duplicate submission for the same tab during rapid Enter/form events.
+    // Ignore duplicate Enter/form events, then normalize searches and URLs before validation.
     const submittedAt = Date.now();
     if (handleSubmit.lastSubmission?.tabId === tab.id &&
-        submittedAt - handleSubmit.lastSubmission.at < 350) {
-        return;
-    }
+        submittedAt - handleSubmit.lastSubmission.at < 350) return;
     handleSubmit.lastSubmission = { tabId: tab.id, at: submittedAt };
 
-    if (!/^https?:\/\//i.test(input)) {
-        input = input.includes('.') && !input.includes(' ')
-            ? `https://${input}`
-            : `${localStorage.getItem("searchEngine") || "https://www.google.com/search?q="}${encodeURIComponent(input)}`;
+    const normalized = window.StreamJetNavigationUi?.normalizeAddressInput(
+        rawValue,
+        localStorage.getItem("searchEngine") || "https://www.google.com/search?q="
+    );
+    if (!normalized?.valid) {
+        const page = "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Invalid address</title><style>body{font:16px system-ui;background:#111318;color:#e8eaf0;display:grid;place-items:center;min-height:100vh;margin:0}main{max-width:520px;padding:28px;background:#1b1e25;border:1px solid #303540;border-radius:14px}p{color:#b8bfcc}</style><main><h1>That address is not valid</h1><p>Enter a valid HTTP or HTTPS URL, or use a search query.</p></main></html>";
+        const dataUrl = "data:text/html;charset=utf-8," + encodeURIComponent(page);
+        window.StreamJetNavigationUi?.recordLocalNavigation(tab, dataUrl);
+        tab.title = "Invalid address";
+        tab.favicon = null;
+        tab.loading = false;
+        tab.loadError = true;
+        clearTimeout(tab.navigationTimeout);
+        tab.frame.frame.src = dataUrl;
+        updateTabsUI();
+        updateAddressBar();
+        return;
     }
-
-    input = applyDefaultGoogleLanguage(input);
+    const input = applyDefaultGoogleLanguage(normalized.url);
 
     // The local New Tab document is only a launch page. From this point onward,
     // this frame is navigating to a remote destination through Scramjet.
@@ -1638,6 +1751,18 @@ function handleSubmit(url) {
         if (panel) panel.style.display = "flex";
     }
 }
+
+window.addEventListener("message", event => {
+    if (event.origin !== location.origin || event.data?.type !== "streamjet-error-search") return;
+    const tab = getActiveTab();
+    if (!tab?.frame?.frame || event.source !== tab.frame.frame.contentWindow) return;
+    const query = String(event.data.query || "").trim().slice(0, 300);
+    if (!query) return;
+    const allowed = ["https://www.google.com/search?q=", "https://search.brave.com/search?q="];
+    const stored = localStorage.getItem("searchEngine");
+    const engine = allowed.includes(stored) ? stored : allowed[0];
+    handleSubmit(engine + encodeURIComponent(query));
+});
 
 function updateLoadingBar(tab, percent) {
     if (tab.id !== activeTabId) return;
@@ -1982,6 +2107,22 @@ function waitForServiceWorkerControl(registration, timeoutMs = 25000) {
             inspectWorker(registration.installing);
             const controller = navigator.serviceWorker.controller;
             if (isExpectedWorker(controller)) {
+                // If this page was already controlled by an older version,
+                // reload once so all page-side Scramjet code starts under the
+                // newly activated worker rather than mixing worker versions.
+                if (currentController && !isExpectedWorker(currentController)) {
+                    const reloadGuardKey = "streamjet:sw-controller-reload";
+                    try {
+                        if (sessionStorage.getItem(reloadGuardKey) !== expectedScript) {
+                            sessionStorage.setItem(reloadGuardKey, expectedScript);
+                            console.info("[StreamJet startup] Updated service worker took control; reloading once for a clean controller session.");
+                            location.reload();
+                        }
+                    } catch (error) {
+                        // Fail closed: never reload when the loop guard cannot be persisted.
+                        console.warn("[StreamJet startup] Could not persist the service-worker reload guard; skipping automatic reload.", error);
+                    }
+                }
                 finish(controller);
             }
         };
@@ -2025,16 +2166,20 @@ document.addEventListener('DOMContentLoaded', async function () {
             throw new Error("This browser does not support service workers, which are required for proxied pages.");
         }
 
-        // Register the current version and wait until this exact worker controls
-        // the page before allowing any Scramjet frames to be created.
+        // Register the current version, then attach the controller watcher
+        // before requesting an update so a fast activation cannot be missed.
         swRegistration = await navigator.serviceWorker.register(
             getBasePath() + SERVICE_WORKER_SCRIPT,
             { scope: getBasePath(), updateViaCache: "none" }
         );
 
-        // Wait for this registration's installing worker, not merely the
-        // origin-wide ready promise (which may resolve to an older active worker).
-        const controllingWorker = await waitForServiceWorkerControl(swRegistration, 25000);
+        // Observe this registration's exact worker, not merely the origin-wide
+        // ready promise (which may resolve to an older active worker).
+        const controlPromise = waitForServiceWorkerControl(swRegistration, 25000);
+        swRegistration.update().catch(error =>
+            console.warn("[StreamJet startup] Service worker update check failed:", error)
+        );
+        const controllingWorker = await controlPromise;
         console.info("[StreamJet startup] Service worker controls this page:", {
             scriptURL: controllingWorker.scriptURL,
             state: controllingWorker.state,
@@ -2051,10 +2196,6 @@ document.addEventListener('DOMContentLoaded', async function () {
             proxyWarning.style.display = "none";
         }
         console.info("[StreamJet startup] Scramjet 2.x transport ready.");
-
-        swRegistration.update().catch(error =>
-            console.warn("Service worker update check failed:", error)
-        );
 
         if (tabs.length === 0) createTab(true);
         checkHashParameters();

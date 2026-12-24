@@ -10,10 +10,131 @@
   const NAVIGATION_INTENT_KINDS = new Set([
     "anchor", "link", "control", "enter", "submit"
   ]);
-  const REPLACE_TO_PUSH_INTENT_KINDS = new Set([
-    "control", "enter", "submit"
-  ]);
 
+  function normalizeAddressInput(value, searchEngine = "https://www.google.com/search?q=") {
+    const raw = String(value ?? "").trim();
+    if (!raw) return { valid: false, error: "Enter a URL or search query." };
+    let candidate;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
+      if (!/^https?:\/\//i.test(raw)) return { valid: false, error: "Only HTTP and HTTPS URLs are supported." };
+      candidate = raw;
+    } else if (!/\s/.test(raw) && /^(?:localhost|(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+)?(?:[/?#].*)?$/i.test(raw)) {
+      candidate = "https://" + raw;
+    } else {
+      const allowed = ["https://www.google.com/search?q=", "https://search.brave.com/search?q="];
+      const engine = allowed.includes(searchEngine) ? searchEngine : allowed[0];
+      candidate = engine + encodeURIComponent(raw);
+    }
+    try {
+      const destination = new URL(candidate);
+      if (!["http:", "https:"].includes(destination.protocol) || !destination.hostname) throw new TypeError("Invalid web URL");
+      return { valid: true, url: destination.href };
+    } catch {
+      return { valid: false, error: "That URL is not valid. Check its address and try again." };
+    }
+  }
+
+  function beginTabReload(tab, now = Date.now(), debounceMs = 900) {
+    if (!tab || tab.reloadInFlight) return false;
+    if (Number.isFinite(tab.lastReloadAt) && now - tab.lastReloadAt < debounceMs) return false;
+    tab.lastReloadAt = now;
+    tab.reloadInFlight = true;
+    return true;
+  }
+
+  function finishTabReload(tab) {
+    if (!tab) return false;
+    clearTimeout(tab.reloadGuardTimer);
+    tab.reloadGuardTimer = null;
+    const wasInFlight = Boolean(tab.reloadInFlight);
+    tab.reloadInFlight = false;
+    return wasInFlight;
+  }
+
+  function beginTabNavigation(tab, options = {}) {
+    if (!tab) return null;
+    const currentGeneration = Number.isSafeInteger(tab.navigationGeneration) &&
+      tab.navigationGeneration >= 0 ? tab.navigationGeneration : 0;
+    const generation = currentGeneration >= Number.MAX_SAFE_INTEGER ? 1 : currentGeneration + 1;
+    const sourceDocument = tab.frameDocumentState?.document || tab.lastLoadedDocument || null;
+
+    tab.navigationGeneration = generation;
+    tab.expectedDocumentGeneration = generation;
+    tab.navigationSourceDocument = sourceDocument;
+    tab.navigationExpectedDocumentChange = options.sameDocument !== true;
+
+    if (options.preserveCurrentDocument && tab.frameDocumentState) {
+      tab.frameDocumentState.generation = generation;
+    }
+    return generation;
+  }
+
+  function bindTabFrameDocument(tab, frameDocument, currentFrameDocument, initialUrl = "") {
+    if (!tab || !frameDocument || frameDocument !== currentFrameDocument) return null;
+    const state = {
+      document: frameDocument,
+      generation: Number.isSafeInteger(tab.navigationGeneration) ? tab.navigationGeneration : 0,
+      url: String(initialUrl || "")
+    };
+    tab.frameDocumentState = state;
+    return state;
+  }
+
+  function isCurrentTabFrameDocument(tab, state, currentFrameDocument) {
+    return Boolean(
+      tab && state && state === tab.frameDocumentState &&
+      state.document === currentFrameDocument &&
+      state.generation === (Number.isSafeInteger(tab.navigationGeneration)
+        ? tab.navigationGeneration
+        : 0)
+    );
+  }
+
+  function isCurrentTabFrameLoad(tab, state, currentFrameDocument) {
+    if (!tab || !currentFrameDocument) return false;
+    const generation = Number.isSafeInteger(tab.navigationGeneration) ? tab.navigationGeneration : 0;
+    if (tab.expectedDocumentGeneration !== generation) return false;
+
+    const sourceDocument = tab.navigationSourceDocument || null;
+    const documentChanged = currentFrameDocument !== sourceDocument;
+    if (tab.navigationExpectedDocumentChange !== false && !documentChanged) return false;
+
+    if (isCurrentTabFrameDocument(tab, state, currentFrameDocument)) return true;
+
+    // Service-worker error pages may not run Scramjet's client init hook.
+    // A genuinely changed Document still belongs to this navigation generation.
+    return documentChanged;
+  }
+
+  function completeTabFrameNavigation(tab, currentFrameDocument) {
+    if (!tab || !currentFrameDocument) return false;
+    const generation = Number.isSafeInteger(tab.navigationGeneration) ? tab.navigationGeneration : 0;
+    if (tab.expectedDocumentGeneration !== generation) return false;
+    if (tab.navigationExpectedDocumentChange !== false &&
+        currentFrameDocument === (tab.navigationSourceDocument || null)) return false;
+
+    tab.lastLoadedDocument = currentFrameDocument;
+    tab.navigationSourceDocument = null;
+    tab.navigationExpectedDocumentChange = false;
+    if (tab.frameDocumentState?.document !== currentFrameDocument) {
+      tab.frameDocumentState = null;
+    }
+    return true;
+  }
+
+  function recordLocalNavigation(tab, dataUrl) {
+    if (!tab || typeof dataUrl !== "string" || !dataUrl.startsWith("data:")) return false;
+    beginTabNavigation(tab);
+    const history = initializeTabHistory(tab);
+    history.splice(tab.historyIndex + 1);
+    history.push(dataUrl);
+    tab.historyIndex = history.length - 1;
+    tab.startPageUrl = dataUrl;
+    tab.localStartPage = true;
+    tab.isNewTab = true;
+    tab.url = "";
+    return true;
+  }
   function submitAddressBar(addressBar, navigate) {
     if (!addressBar || typeof navigate !== "function") return false;
     const rawValue = String(addressBar.value ?? "").trim();
@@ -104,6 +225,187 @@
       left.pathname === right.pathname);
   }
 
+  const BACKGROUND_TRACKING_PARAM_PATTERN = /^(?:sca_esv|sxsrf|ved|ei|utm_.+)$/i;
+
+  function changesOnlyBackgroundTrackingParams(first, second) {
+    const left = parseHttpUrl(first);
+    const right = parseHttpUrl(second);
+    if (!left || !right ||
+        left.origin !== right.origin ||
+        left.pathname !== right.pathname ||
+        left.hash !== right.hash) {
+      return false;
+    }
+
+    const keys = new Set([
+      ...left.searchParams.keys(),
+      ...right.searchParams.keys()
+    ]);
+    let changed = false;
+    for (const key of keys) {
+      const before = left.searchParams.getAll(key);
+      const after = right.searchParams.getAll(key);
+      if (before.length === after.length && before.every((value, index) => value === after[index])) {
+        continue;
+      }
+      changed = true;
+      if (!BACKGROUND_TRACKING_PARAM_PATTERN.test(key)) return false;
+    }
+    return changed;
+  }
+
+  function isDomainOrSubdomain(hostname, domain) {
+    return hostname === domain || hostname.endsWith("." + domain);
+  }
+
+  function getGoogleSearchMode(url) {
+    const udm = String(url.searchParams.get("udm") || "").trim().toLowerCase();
+    if (udm) {
+      const namedModes = {
+        "2": "images",
+        "7": "videos",
+        "vids": "videos",
+        "12": "news",
+        "14": "web",
+        "web": "web",
+        "18": "forums",
+        "28": "shopping",
+        "36": "books",
+        "39": "short-videos",
+        "short_vids": "short-videos",
+        "50": "ai"
+      };
+      return namedModes[udm] || "udm:" + udm;
+    }
+
+    const tbm = String(url.searchParams.get("tbm") || "").trim().toLowerCase();
+    if (!tbm) return "all";
+    const legacyModes = {
+      isch: "images",
+      vid: "videos",
+      nws: "news",
+      shop: "shopping",
+      bks: "books"
+    };
+    return legacyModes[tbm] || "tbm:" + tbm;
+  }
+
+  function getSearchPageInfo(value) {
+    const url = parseHttpUrl(value);
+    if (!url) return null;
+
+    const hostname = url.hostname.toLowerCase().replace(/\.$/, "");
+    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    const isGoogleDomain = hostname === "google.com" ||
+      isDomainOrSubdomain(hostname, "google.com") ||
+      /(?:^|\.)google\.(?:com(?:\.[a-z]{2})?|co\.[a-z]{2}|[a-z]{2,3})$/.test(hostname);
+
+    if (isGoogleDomain && pathname === "/search") {
+      return {
+        engine: "google",
+        mode: getGoogleSearchMode(url),
+        queryParam: "q",
+        url
+      };
+    }
+
+    if (isDomainOrSubdomain(hostname, "bing.com")) {
+      const modes = {
+        "/search": "web",
+        "/images/search": "images",
+        "/videos/search": "videos",
+        "/news/search": "news"
+      };
+      const mode = modes[pathname];
+      return mode ? { engine: "bing", mode, queryParam: "q", url } : null;
+    }
+
+    if (isDomainOrSubdomain(hostname, "duckduckgo.com") && pathname === "/") {
+      const mode = String(
+        url.searchParams.get("iax") || url.searchParams.get("ia") || "web"
+      ).trim().toLowerCase();
+      return {
+        engine: "duckduckgo",
+        mode,
+        queryParam: "q",
+        url
+      };
+    }
+
+    if (hostname === "search.brave.com") {
+      const modes = {
+        "/search": "web",
+        "/images": "images",
+        "/videos": "videos",
+        "/news": "news"
+      };
+      const mode = modes[pathname];
+      return mode ? { engine: "brave", mode, queryParam: "q", url } : null;
+    }
+
+    if (isDomainOrSubdomain(hostname, "ecosia.org")) {
+      const modes = {
+        "/search": "web",
+        "/images": "images",
+        "/videos": "videos",
+        "/news": "news"
+      };
+      const mode = modes[pathname];
+      return mode ? { engine: "ecosia", mode, queryParam: "q", url } : null;
+    }
+
+    if (hostname === "search.yahoo.com" && /^\/search(?:\/|$)/.test(pathname)) {
+      return { engine: "yahoo", mode: "web", queryParam: "p", url };
+    }
+    if (hostname === "images.search.yahoo.com" &&
+        /^\/search(?:\/images)?(?:\/|$)/.test(pathname)) {
+      return { engine: "yahoo", mode: "images", queryParam: "p", url };
+    }
+    if (hostname === "video.search.yahoo.com" &&
+        /^\/search(?:\/video)?(?:\/|$)/.test(pathname)) {
+      return { engine: "yahoo", mode: "videos", queryParam: "p", url };
+    }
+
+    if (isDomainOrSubdomain(hostname, "qwant.com") && pathname === "/") {
+      const mode = String(url.searchParams.get("t") || "web").trim().toLowerCase();
+      return {
+        engine: "qwant",
+        mode,
+        queryParam: "q",
+        url
+      };
+    }
+
+    return null;
+  }
+
+  function normalizeSearchModeTransition(currentValue, destinationValue) {
+    const current = getSearchPageInfo(currentValue);
+    const destination = getSearchPageInfo(destinationValue);
+    if (!current || !destination ||
+        current.engine !== destination.engine ||
+        current.mode === destination.mode) {
+      return null;
+    }
+
+    // A vertical switch belongs to the current search only when the source
+    // has a real query and the destination either keeps it or omits it.
+    // Never merge two different queries into one search-history sequence.
+    const currentQuery = current.url.searchParams.get(current.queryParam);
+    if (currentQuery == null || !currentQuery.trim()) return null;
+
+    if (destination.url.searchParams.has(destination.queryParam)) {
+      const destinationQuery = destination.url.searchParams.get(destination.queryParam);
+      if (!destinationQuery || destinationQuery !== currentQuery) return null;
+    } else {
+      // Some Google result modes omit q even though the query remains visible
+      // in the page. Store it in the URL so the entry can be restored directly.
+      destination.url.searchParams.set(destination.queryParam, currentQuery);
+    }
+
+    return destination.url.href;
+  }
+
   function clearTabUserNavigation(tab) {
     if (!tab) return false;
     if (tab.userNavigationPendingTimer != null) {
@@ -145,6 +447,7 @@
   function recordUserNavigation(tab, candidateUrl) {
     if (!tab) return false;
     clearTabUserNavigation(tab);
+    beginTabNavigation(tab);
     return recordTabHistory(tab, candidateUrl, "push");
   }
 
@@ -202,13 +505,17 @@
     const destination = parseHttpUrl(candidateUrl);
     if (!destination) return false;
 
-    const url = destination.href;
     const history = initializeTabHistory(tab);
     const current = history[tab.historyIndex];
+    const searchModeUrl = normalizeSearchModeTransition(current, destination.href);
+    const url = searchModeUrl || destination.href;
     const pending = isUserNavigationPending(tab, now);
     const kind = pending ? tab.userNavigationPendingKind : null;
+    // A recognized search-result mode switch is a distinct visit even when
+    // the engine reports it through replaceState or its tab click is not
+    // exposed as a semantic link/button to the browser wrapper.
     const promoteReplaceToPush = mode === "replace" &&
-      pending && REPLACE_TO_PUSH_INTENT_KINDS.has(kind);
+      (pending || Boolean(searchModeUrl));
     const effectiveMode = promoteReplaceToPush ? "push" : mode;
 
     if (current === url) {
@@ -217,9 +524,16 @@
       return true;
     }
 
-    // Same-origin, same-path replaceState calls remain telemetry unless they
-    // follow a real Enter, submit, or button-control navigation.
-    if (effectiveMode === "replace" && hasSameOriginAndPath(current, url)) return false;
+    if (mode === "replace" && hasSameOriginAndPath(current, url)) {
+      // Intermediate fragments and pure tracking-param mutations must not
+      // consume a pending click before the page's actual SPA destination arrives.
+      if (differsOnlyByHash(current, url) && kind !== "anchor") return false;
+      if (changesOnlyBackgroundTrackingParams(current, url)) return false;
+
+      // Unrecognized same-path replaceState changes remain background noise.
+      // Known search-mode changes and fresh user actions were promoted above.
+      if (!promoteReplaceToPush) return false;
+    }
 
     if (effectiveMode === "push") {
       history.splice(tab.historyIndex + 1);
@@ -277,14 +591,21 @@
     const nextIndex = tab.historyIndex + offset;
     if (nextIndex < 0 || nextIndex >= history.length) return null;
 
+    const currentUrl = history[tab.historyIndex];
     const url = history[nextIndex];
     if (!applyTabHistoryEntry(tab, url)) return null;
     tab.historyIndex = nextIndex;
     clearTabUserNavigation(tab);
+    const isSameDocument = differsOnlyByHash(currentUrl, url);
+    beginTabNavigation(tab, {
+      preserveCurrentDocument: isSameDocument,
+      sameDocument: isSameDocument
+    });
 
     return {
       url,
       isStartPage: isStartPageHistoryEntry(url),
+      isSameDocument,
       historyIndex: tab.historyIndex,
       canGoBack: tab.historyIndex > 0,
       canGoForward: tab.historyIndex < history.length - 1
@@ -451,7 +772,7 @@
     return "interaction";
   }
 
-  function installFrameInteractionListeners(frameWindow, tab) {
+  function installFrameInteractionListeners(frameWindow, tab, onNavigationIntent = null) {
     if (!frameWindow || typeof frameWindow.addEventListener !== "function" || !tab) {
       return false;
     }
@@ -477,6 +798,13 @@
 
       const kind = getGestureKind(event, eventType, frameWindow, elements);
       markTabUserInteraction(tab, { kind });
+      if (NAVIGATION_INTENT_KINDS.has(kind) && typeof onNavigationIntent === "function") {
+        try {
+          onNavigationIntent(kind, eventType);
+        } catch (error) {
+          console.warn("[StreamJet navigation] Could not mark a frame navigation intent:", error);
+        }
+      }
     };
 
     try {
@@ -567,6 +895,15 @@
 
   return {
     START_PAGE_HISTORY_ENTRY,
+    normalizeAddressInput,
+    beginTabReload,
+    beginTabNavigation,
+    bindTabFrameDocument,
+    completeTabFrameNavigation,
+    finishTabReload,
+    isCurrentTabFrameDocument,
+    isCurrentTabFrameLoad,
+    recordLocalNavigation,
     blurAddressBar,
     blurAddressBarForFrameNavigation,
     focusFrame,
