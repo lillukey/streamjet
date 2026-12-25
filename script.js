@@ -2203,10 +2203,66 @@ function describeServiceWorkerRegistration(registration) {
 }
 
 function waitForServiceWorkerControl(registration, timeoutMs = 25000) {
+    const controlPolicy = window.StreamJetServiceWorkerControl;
+    if (!controlPolicy) {
+        return Promise.reject(new Error("The Service Worker compatibility helper did not load."));
+    }
+
     const expectedScript = new URL(getBasePath() + SERVICE_WORKER_SCRIPT, location.href).href;
-    const isExpectedWorker = worker => worker?.scriptURL === expectedScript;
+    const isExpectedWorker = worker =>
+        controlPolicy.isExactScriptURL(worker?.scriptURL, expectedScript);
+    const isCompatibleWorker = worker =>
+        controlPolicy.isSameScriptPath(worker?.scriptURL, expectedScript);
     const currentController = navigator.serviceWorker.controller;
+
     if (isExpectedWorker(currentController)) {
+        return Promise.resolve(currentController);
+    }
+
+    // Older StreamJet releases registered /sw.js without the current cache-busting
+    // query. Browsers keep that controller until an update activates; requiring
+    // an exact URL here deadlocks startup even though the existing worker can
+    // already route Scramjet requests for this same app and scope.
+    if (isCompatibleWorker(currentController)) {
+        console.warn("[StreamJet startup] Existing service worker uses the same script path with an older URL version. Continuing while the updated worker installs.", {
+            currentScript: currentController.scriptURL,
+            expectedScript
+        });
+
+        let watching = true;
+        const cleanup = () => {
+            if (!watching) return;
+            watching = false;
+            navigator.serviceWorker.removeEventListener("controllerchange", onLateControllerChange);
+            window.removeEventListener("pagehide", cleanup);
+        };
+
+        const onLateControllerChange = () => {
+            const nextController = navigator.serviceWorker.controller;
+            if (!isExpectedWorker(nextController)) return;
+            cleanup();
+
+            if (!controlPolicy.shouldReloadForControllerChange(
+                currentController.scriptURL,
+                nextController.scriptURL,
+                expectedScript
+            )) return;
+
+            const reloadGuardKey = "streamjet:sw-controller-reload";
+            try {
+                if (sessionStorage.getItem(reloadGuardKey) !== expectedScript) {
+                    sessionStorage.setItem(reloadGuardKey, expectedScript);
+                    console.info("[StreamJet startup] Updated service worker took control; reloading once for a clean controller session.");
+                    location.reload();
+                }
+            } catch (error) {
+                console.warn("[StreamJet startup] Could not persist the service-worker reload guard; skipping automatic reload.", error);
+            }
+        };
+
+        navigator.serviceWorker.addEventListener("controllerchange", onLateControllerChange);
+        window.addEventListener("pagehide", cleanup, { once: true });
+        onLateControllerChange();
         return Promise.resolve(currentController);
     }
 
@@ -2251,25 +2307,7 @@ function waitForServiceWorkerControl(registration, timeoutMs = 25000) {
         const onChange = () => {
             inspectWorker(registration.installing);
             const controller = navigator.serviceWorker.controller;
-            if (isExpectedWorker(controller)) {
-                // If this page was already controlled by an older version,
-                // reload once so all page-side Scramjet code starts under the
-                // newly activated worker rather than mixing worker versions.
-                if (currentController && !isExpectedWorker(currentController)) {
-                    const reloadGuardKey = "streamjet:sw-controller-reload";
-                    try {
-                        if (sessionStorage.getItem(reloadGuardKey) !== expectedScript) {
-                            sessionStorage.setItem(reloadGuardKey, expectedScript);
-                            console.info("[StreamJet startup] Updated service worker took control; reloading once for a clean controller session.");
-                            location.reload();
-                        }
-                    } catch (error) {
-                        // Fail closed: never reload when the loop guard cannot be persisted.
-                        console.warn("[StreamJet startup] Could not persist the service-worker reload guard; skipping automatic reload.", error);
-                    }
-                }
-                finish(controller);
-            }
+            if (isExpectedWorker(controller)) finish(controller);
         };
 
         const timer = setTimeout(() => {
@@ -2281,14 +2319,11 @@ function waitForServiceWorkerControl(registration, timeoutMs = 25000) {
 
         registration.addEventListener("updatefound", onUpdateFound);
         navigator.serviceWorker.addEventListener("controllerchange", onChange);
-
-        // register() may return while an older active worker still exists and
-        // the replacement is installing. Observe that installer directly;
-        // navigator.serviceWorker.ready can resolve to the older active worker.
         inspectWorker(registration.installing);
         onChange();
     });
 }
+
 // =====================================================
 // MAIN INITIALIZATION
 // =====================================================

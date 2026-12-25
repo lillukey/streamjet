@@ -12,11 +12,13 @@ on:
       - "sw.js"
       - "wisp-session-manager.js"
       - "wisp-routing-policy.js"
+      - "service-worker-control.js"
       - "retry-policy.js"
       - "index.html"
       - "tests/srcset-rewriter.test.cjs"
       - "tests/wisp-session-manager.test.cjs"
       - "tests/wisp-routing-policy.test.cjs"
+      - "tests/service-worker-control.test.cjs"
       - "tests/retry-policy.test.cjs"
       - "tests/navigation-ui.test.cjs"
       - "tests/sw-error-response.test.cjs"
@@ -29,10 +31,12 @@ on:
       - "sw.js"
       - "wisp-session-manager.js"
       - "wisp-routing-policy.js"
+      - "service-worker-control.js"
       - "retry-policy.js"
       - "tests/srcset-rewriter.test.cjs"
       - "tests/wisp-session-manager.test.cjs"
       - "tests/wisp-routing-policy.test.cjs"
+      - "tests/service-worker-control.test.cjs"
       - "tests/retry-policy.test.cjs"
       - "tests/navigation-ui.test.cjs"
       - "tests/sw-error-response.test.cjs"
@@ -60,12 +64,14 @@ jobs:
           node --check sw.js
           node --check wisp-session-manager.js
           node --check wisp-routing-policy.js
+          node --check service-worker-control.js
           node --check retry-policy.js
           node --check tests/srcset-rewriter.test.cjs
           node --check tests/wisp-session-manager.test.cjs
           node --check tests/wisp-routing-policy.test.cjs
+          node --check tests/service-worker-control.test.cjs
           node --check tests/retry-policy.test.cjs
           node --check tests/navigation-ui.test.cjs
           node --check tests/sw-error-response.test.cjs
       - name: Run navigation, service-worker, and transport regression tests
-        run: node --test tests/srcset-rewriter.test.cjs tests/wisp-session-manager.test.cjs tests/wisp-routing-policy.test.cjs tests/retry-policy.test.cjs tests/navigation-ui.test.cjs tests/sw-error-response.test.cjs
+        run: node --test tests/srcset-rewriter.test.cjs tests/wisp-session-manager.test.cjs tests/wisp-routing-policy.test.cjs tests/service-worker-control.test.cjs tests/retry-policy.test.cjs tests/navigation-ui.test.cjs tests/sw-error-response.test.cjs
