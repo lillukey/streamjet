@@ -470,7 +470,10 @@ function isRetryableScramjetError(error, seen = new Set()) {
     return true;
   }
 
-  return isRetryableScramjetError(error.cause, seen);
+  for (const nested of [error.cause, error.primaryError, error.fallbackError, error.rotationError]) {
+    if (isRetryableScramjetError(nested, seen)) return true;
+  }
+  return false;
 }
 
 async function routeWithScramjetRetry(event) {
