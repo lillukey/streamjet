@@ -267,7 +267,9 @@
         (code, reason) => {
           if (terminal) return;
           try { pair[1](code, reason); }
-          finally { releaseTimer = setTimeout(release, 2_000); }
+          finally {
+            if (!terminal) releaseTimer = setTimeout(release, 2_000);
+          }
         }
       ];
     }
