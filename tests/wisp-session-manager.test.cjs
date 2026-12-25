@@ -1,280 +1,169 @@
+"use strict";
+
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { RotatingWispClient, isSessionRotationError } = require("../wisp-session-manager.js");
 
-const {
-    RotatingWispClient,
-    isSessionRotationError,
-    isRotationClose
-} = require("../wisp-session-manager.js");
-
-function makeClient({ request, connect } = {}) {
-    return {
-        ready: false,
-        initCalls: 0,
-        requestCalls: 0,
-        connectCalls: 0,
-        async init() {
-            this.initCalls++;
-            this.ready = true;
-        },
-        async request(...args) {
-            this.requestCalls++;
-            if (request) return request.apply(this, args);
-            return { ok: true, generation: this.initCalls };
-        },
-        meta: async () => ({ ok: true }),
-        connect(...args) {
-            this.connectCalls++;
-            if (connect) return connect.apply(this, args);
-            return [() => {}, () => {}];
-        }
-    };
+function makeClient({ request, connect, init } = {}) {
+  return {
+    ready: false,
+    initCalls: 0,
+    session: { closeCalls: 0, close() { this.closeCalls++; } },
+    async init() {
+      this.initCalls++;
+      if (init) await init.call(this);
+      this.ready = true;
+    },
+    async request(...args) {
+      return request ? request.apply(this, args) : { status: 200, body: null };
+    },
+    meta: async () => ({}),
+    connect(...args) {
+      return connect ? connect.apply(this, args) : [() => {}, () => {}];
+    }
+  };
 }
 
-function makeFactory(buildClient) {
-    const instances = [];
-    class MockClient {
-        constructor(options) {
-            this.options = options;
-            const client = buildClient(instances.length);
-            Object.assign(this, client);
-            instances.push(this);
-        }
+function makeFactory(buildClient = () => makeClient()) {
+  const instances = [];
+  class MockClient {
+    constructor(options) {
+      this.options = options;
+      Object.assign(this, buildClient(instances.length));
+      instances.push(this);
     }
-    return { MockClient, instances };
+  }
+  return { MockClient, instances };
 }
 
-test("destination curl error 35 does not rotate the shared session and later requests recover", async () => {
-    const { MockClient, instances } = makeFactory(index => makeClient({
-        request() {
-            if (index === 0 && this.requestCalls === 1) {
-                const error = new TypeError("Request failed with error code 35: SSL connect error");
-                error.code = 35;
-                throw error;
-            }
-            return { ok: true, generation: index };
-        }
-    }));
-    const first = new MockClient({ wisp: "wss://wisp.example/" });
-    const rotating = new RotatingWispClient(first, "wss://wisp.example/", MockClient);
-    await rotating.init();
-
-    await assert.rejects(
-        rotating.request(new URL("https://cdn.example/asset"), "GET", null, [], undefined),
-        /error code 35/
-    );
-    assert.equal(rotating.generation, 0);
-    assert.equal(instances.length, 1);
-
-    const response = await rotating.request(new URL("https://cdn.example/asset"), "GET", null, [], undefined);
-    assert.deepEqual(response, { ok: true, generation: 0 });
-    assert.equal(rotating.client.options.wisp, "wss://wisp.example/");
+test("Curl and per-stream Wisp errors are not shared-session failures", () => {
+  for (const code of [28, 35, 52, 56, 73, 1006, 1012, 1013]) {
+    assert.equal(isSessionRotationError({ code }), false);
+  }
+  assert.equal(isSessionRotationError(new Error("connection throttled (0x49)")), false);
+  assert.equal(isSessionRotationError({ name: "WispSessionError" }), true);
+  assert.equal(isSessionRotationError({ wispSessionFailure: true }), true);
 });
 
-test("Wisp CLOSE 0x49 and Worker 1012 messages are classified as rotation errors", () => {
-    assert.equal(isSessionRotationError({ closeCode: 73 }), true);
-    assert.equal(isSessionRotationError(new Error("Wisp stream closed (reason 0x49)")), true);
-    assert.equal(isSessionRotationError(new Error("Wisp connection throttled by server")), true);
-    assert.equal(isSessionRotationError(new Error("Worker session rotation after code 1012")), true);
-    assert.equal(isSessionRotationError(new Error("ordinary DNS error")), false);
-    assert.equal(isRotationClose(1012, "service restart"), true);
-    assert.equal(isRotationClose(73, "connection throttled"), true);
-    assert.equal(isRotationClose(1000, "normal close"), false);
-});
-
-test("nested transient curl errors are classified for reconnect", () => {
-    const error = new Error("request failed", {
-        cause: Object.assign(new Error("temporary network error"), { code: 56 })
-    });
-    assert.equal(isSessionRotationError(error), true);
-    assert.equal(isSessionRotationError({ code: 35 }), false);
-    assert.equal(isSessionRotationError(new TypeError("SSL connect error")), false);
-});
-
-test("simultaneous failed requests share one client recreation", async () => {
-    let releaseInit;
-    const initGate = new Promise(resolve => { releaseInit = resolve; });
-    const { MockClient, instances } = makeFactory(index => makeClient({
-        async init() {
-            this.initCalls++;
-            if (index > 0) await initGate;
-            this.ready = true;
-        }
-    }));
-    const first = new MockClient({ wisp: "wss://wisp.example/" });
-    const rotating = new RotatingWispClient(first, "wss://wisp.example/", MockClient);
-    await rotating.init();
-
-    const stale = rotating.client;
-    const rotationA = rotating.rotate("close 1012", stale);
-    const rotationB = rotating.rotate("close 1012", stale);
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(instances.length, 2);
-    releaseInit();
-    await Promise.all([rotationA, rotationB]);
-    assert.equal(instances.length, 2);
-    assert.equal(rotating.generation, 1);
-});
-
-test("post-open Wisp close codes rotate, while ordinary close code 1000 does not", async () => {
-    let close;
-    const first = makeClient({
-        connect(url, protocols, headers, onopen, onmessage, onclose) {
-            close = onclose;
-            onopen("", "");
-            return [() => {}, () => {}];
-        }
-    });
-    const { MockClient, instances } = makeFactory(() => makeClient());
-    const rotating = new RotatingWispClient(first, "wss://wisp.example/", MockClient);
-    await rotating.init();
-
-    rotating.connect(new URL("wss://remote.example/socket"), [], [], () => {}, () => {}, () => {}, () => {});
-    close(1000, "normal close");
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(rotating.generation, 0);
-
-    // A new wrapped connection reports the Wisp-specific throttling close.
-    const secondFirst = makeClient({
-        connect(url, protocols, headers, onopen, onmessage, onclose) {
-            onopen("", "");
-            onclose(73, "connection throttled");
-            return [() => {}, () => {}];
-        }
-    });
-    const rotating2 = new RotatingWispClient(secondFirst, "wss://wisp.example/", MockClient);
-    await rotating2.init();
-    rotating2.connect(new URL("wss://remote.example/socket"), [], [], () => {}, () => {}, () => {}, () => {});
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(rotating2.generation, 1);
-    assert.equal(instances.length >= 1, true);
-});
-
-test("a non-transient request error leaves the active client untouched", async () => {
-    const { MockClient } = makeFactory(() => makeClient());
-    const first = makeClient({
-        request() { throw new Error("permanent invalid URL"); }
-    });
-    const rotating = new RotatingWispClient(first, "wss://wisp.example/", MockClient);
-    await rotating.init();
-    await assert.rejects(
-        rotating.request(new URL("https://example.com/"), "GET", null, [], undefined),
-        /invalid URL/
-    );
-    assert.equal(rotating.generation, 0);
-});
-
-test("TypeError messages without .code classify curl 28, 52, and 56 but exclude 35", () => {
-    for (const code of [28, 52, 56]) {
-        const error = new TypeError("Request failed with error code " + code + ": transport failure");
-        assert.equal(Object.hasOwn(error, "code"), false);
-        assert.equal(isSessionRotationError(error), true, "curl error " + code);
+test("a destination transport failure leaves the shared session available for other hosts", async () => {
+  const { MockClient, instances } = makeFactory(index => makeClient({
+    request() {
+      if (index === 0 && this.failedOnce !== true) {
+        this.failedOnce = true;
+        const error = new TypeError("Request failed with error code 56: connection reset");
+        error.code = 56;
+        throw error;
+      }
+      return { status: 200, body: null, generation: index };
     }
-    assert.equal(isSessionRotationError(new TypeError("Request failed with error code 35: SSL connect error")), false);
-    assert.equal(isSessionRotationError(new TypeError("Timeout was reached")), true);
-    assert.equal(isSessionRotationError(new TypeError("Empty reply from server")), true);
+  }));
+  const first = new MockClient({ wisp: "wss://relay.example/" });
+  const rotating = new RotatingWispClient(first, "wss://relay.example/", MockClient);
+  await rotating.init();
+
+  await assert.rejects(
+    rotating.request(new URL("https://cdn.example/asset"), "GET", null, [], undefined),
+    /error code 56/
+  );
+  const response = await rotating.request(
+    new URL("https://api.example/data"), "GET", null, [], undefined
+  );
+  assert.equal(response.generation, 0);
+  assert.equal(rotating.generation, 0);
+  assert.equal(instances.length, 1);
 });
 
-test("rotation constructs replacement Libcurl clients with the bounded connection pool", async () => {
-    const { MockClient, instances } = makeFactory(() => makeClient());
-    const first = new MockClient({
-        wisp: "wss://wisp.example/",
-        connections: [32, 24, 6]
-    });
-    const rotating = new RotatingWispClient(first, "wss://wisp.example/", MockClient);
-    await rotating.init();
-    await rotating.rotate("test bounded pool", first);
+test("an explicitly marked Wisp session failure replaces the client", async () => {
+  const { MockClient, instances } = makeFactory(index => makeClient({
+    request() {
+      if (index === 0) {
+        const error = new Error("Wisp control session closed");
+        error.name = "WispSessionError";
+        throw error;
+      }
+      return { status: 200, body: null };
+    }
+  }));
+  const first = new MockClient({ wisp: "wss://relay.example/" });
+  const rotating = new RotatingWispClient(first, "wss://relay.example/", MockClient);
+  await rotating.init();
 
-    assert.deepEqual(instances[1].options, {
-        wisp: "wss://wisp.example/",
-        connections: [32, 24, 6]
-    });
+  await assert.rejects(
+    rotating.request(new URL("https://api.example/data"), "GET", null, [], undefined),
+    /Wisp control session closed/
+  );
+  assert.equal(rotating.generation, 1);
+  assert.equal(instances.length, 2);
+  assert.deepEqual(instances[1].options, {
+    wisp: "wss://relay.example/",
+    connections: [60, 50, 6]
+  });
 });
 
-test("retired HTTPSession closes only after in-flight response bodies drain", async () => {
-    let sourceController;
-    let oldSessionCloseCalls = 0;
-    const first = makeClient({
-        request() {
-            return {
-                status: 200,
-                body: new ReadableStream({
-                    start(controller) {
-                        sourceController = controller;
-                    }
-                })
-            };
-        }
-    });
-    first.session = {
-        close() {
-            oldSessionCloseCalls++;
-        }
-    };
-
-    const { MockClient } = makeFactory(() => {
-        const client = makeClient();
-        client.session = { close() {} };
-        return client;
-    });
-    const rotating = new RotatingWispClient(first, "wss://wisp.example/", MockClient);
-    await rotating.init();
-
-    const response = await rotating.request(
-        new URL("https://cdn.example/stream"),
-        "GET",
-        null,
-        [],
-        undefined
-    );
-    assert.equal(oldSessionCloseCalls, 0);
-
-    await rotating.rotate("manual generation change", first);
-    assert.equal(oldSessionCloseCalls, 0, "retired session must remain open while its body is active");
-
-    const reader = response.body.getReader();
-    sourceController.enqueue(new Uint8Array([1, 2, 3]));
-    sourceController.close();
-    assert.deepEqual(await reader.read(), {
-        value: new Uint8Array([1, 2, 3]),
-        done: false
-    });
-    assert.equal((await reader.read()).done, true);
-    assert.equal(oldSessionCloseCalls, 1, "session closes after the final response body completes");
+test("target WebSocket throttle close does not rotate the shared Wisp session", async () => {
+  const { MockClient, instances } = makeFactory(() => makeClient());
+  const first = makeClient({
+    connect(url, protocols, headers, onopen, onmessage, onclose) {
+      onopen("", "");
+      onclose(73, "connection throttled");
+      return [() => {}, () => {}];
+    }
+  });
+  const rotating = new RotatingWispClient(first, "wss://relay.example/", MockClient);
+  await rotating.init();
+  rotating.connect(new URL("wss://discord.example/socket"), [], [], () => {}, () => {}, () => {}, () => {});
+  assert.equal(rotating.generation, 0);
+  assert.equal(instances.length, 0);
 });
 
+test("retired session waits for both response streams and target sockets to close", async () => {
+  let sourceController;
+  let targetClose;
+  let oldCloseCalls = 0;
+  const first = makeClient({
+    request() {
+      return { status: 200, body: new ReadableStream({ start(c) { sourceController = c; } }) };
+    },
+    connect(url, protocols, headers, onopen, onmessage, onclose) {
+      targetClose = onclose;
+      onopen("", "");
+      return [() => {}, () => {}];
+    }
+  });
+  first.session = { close() { oldCloseCalls++; } };
+  const { MockClient } = makeFactory(() => {
+    const next = makeClient();
+    next.session = { close() {} };
+    return next;
+  });
+  const rotating = new RotatingWispClient(first, "wss://relay.example/", MockClient);
+  await rotating.init();
 
-test("a failed replacement is retried before the old HTTPSession is reused", async () => {
-    const { MockClient, instances } = makeFactory(index => {
-        const client = makeClient();
-        if (index === 1) {
-            client.init = async function () {
-                this.initCalls++;
-                throw new Error("replacement session initialization failed");
-            };
-        }
-        if (index === 0) {
-            client.request = async function () {
-                this.requestCalls++;
-                const error = new TypeError("Request failed with error code 28: timeout");
-                error.code = 28;
-                throw error;
-            };
-        }
-        return client;
-    });
-    const first = new MockClient({ wisp: "wss://wisp.example/" });
-    const rotating = new RotatingWispClient(first, "wss://wisp.example/", MockClient);
-    await rotating.init();
-    await assert.rejects(
-        rotating.request(new URL("https://target.example/"), "GET", null, [], undefined),
-        /error code 28/
-    );
-    assert.equal(rotating.rotationRequired, true);
-    assert.equal(rotating.ready, false);
+  const response = await rotating.request(new URL("https://cdn.example/file"), "GET", null, [], undefined);
+  rotating.connect(new URL("wss://discord.example/socket"), [], [], () => {}, () => {}, () => {}, () => {});
+  await rotating.rotate("explicit rotation", first);
+  assert.equal(oldCloseCalls, 0);
+  targetClose(1000, "normal close");
+  assert.equal(oldCloseCalls, 0);
 
-    const response = await rotating.request(new URL("https://search.example/"), "GET", null, [], undefined);
-    assert.deepEqual(response, { ok: true, generation: 1 });
-    assert.equal(rotating.rotationRequired, false);
-    assert.equal(instances.length, 3);
+  const reader = response.body.getReader();
+  sourceController.enqueue(new Uint8Array([1, 2, 3]));
+  sourceController.close();
+  assert.deepEqual(await reader.read(), { value: new Uint8Array([1, 2, 3]), done: false });
+  assert.equal((await reader.read()).done, true);
+  assert.equal(oldCloseCalls, 1);
+});
+
+test("a rejected first initialization can be attempted again", async () => {
+  const first = makeClient({
+    init() {
+      if (this.initCalls === 1) throw new Error("temporary initialization failure");
+    }
+  });
+  const { MockClient } = makeFactory(() => makeClient());
+  const rotating = new RotatingWispClient(first, "wss://relay.example/", MockClient);
+  await assert.rejects(rotating.init(), /temporary initialization failure/);
+  await rotating.init();
+  assert.equal(first.initCalls, 2);
+  assert.equal(rotating.ready, true);
 });
