@@ -38,9 +38,11 @@ function makeFactory(buildClient = () => makeClient()) {
 }
 
 test("Curl and per-stream Wisp errors are not shared-session failures", () => {
-  for (const code of [28, 35, 52, 56, 73, 1006, 1012, 1013]) {
+  for (const code of [28, 35, 52, 73, 1006, 1012, 1013]) {
     assert.equal(isSessionRotationError({ code }), false);
   }
+  assert.equal(isSessionRotationError({ code: 55 }), true);
+  assert.equal(isSessionRotationError({ code: 56 }), true);
   assert.equal(isSessionRotationError(new Error("connection throttled (0x49)")), false);
   assert.equal(isSessionRotationError({ name: "WispSessionError" }), true);
   assert.equal(isSessionRotationError({ wispSessionFailure: true }), true);
@@ -51,8 +53,8 @@ test("a destination transport failure leaves the shared session available for ot
     request() {
       if (index === 0 && this.failedOnce !== true) {
         this.failedOnce = true;
-        const error = new TypeError("Request failed with error code 56: connection reset");
-        error.code = 56;
+        const error = new TypeError("Request failed with error code 7: Could not connect to server");
+        error.code = 7;
         throw error;
       }
       return { status: 200, body: null, generation: index };
@@ -64,7 +66,7 @@ test("a destination transport failure leaves the shared session available for ot
 
   await assert.rejects(
     rotating.request(new URL("https://cdn.example/asset"), "GET", null, [], undefined),
-    /error code 56/
+    /error code 7/
   );
   const response = await rotating.request(
     new URL("https://api.example/data"), "GET", null, [], undefined

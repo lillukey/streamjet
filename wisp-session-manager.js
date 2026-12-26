@@ -28,6 +28,23 @@
       isSessionRotationError(error.cause, seen, depth + 1);
   }
 
+  function isCurl55Or56Error(error) {
+    if (routingPolicy?.isCurl55Or56Error) return routingPolicy.isCurl55Or56Error(error);
+    const seen = new Set();
+    let current = error;
+    for (let depth = 0; depth < 6 && current && !seen.has(current); depth++) {
+      seen.add(current);
+      const code = Number(current.code ?? current.errno);
+      const message = String(current.message || current.reason || current || "");
+      if (code === 55 || code === 56 ||
+          /error\s+code\s*[:=]?\s*(?:55|56)\b|failed sending data to the peer|failure with receiving network data/i.test(message)) {
+        return true;
+      }
+      current = current.cause;
+    }
+    return false;
+  }
+
   function normalizeHostname(remote) {
     let hostname = "";
     if (typeof remote === "string") {
@@ -243,7 +260,7 @@
               await manager.recordTransportFailure(hostname, error, activeClient);
 
               const canReplay = allowRetry && requestInfo?.replayable &&
-                deliveredBytes === 0 && isSessionRotationError(error) &&
+                deliveredBytes === 0 && isCurl55Or56Error(error) &&
                 !requestInfo?.signal?.aborted;
               if (!canReplay) throw error;
 
@@ -438,7 +455,7 @@
         try {
           return await this.requestOnce(remote, method, body, headers, signal, true);
         } catch (error) {
-          if (signal?.aborted || !isSessionRotationError(error) || retries >= maxRetries) throw error;
+          if (signal?.aborted || !isCurl55Or56Error(error) || retries >= maxRetries) throw error;
           if (this.rotationPromise) {
             try { await this.rotationPromise; }
             catch { throw error; }
