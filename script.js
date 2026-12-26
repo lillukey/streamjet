@@ -1,20 +1,21 @@
 // =====================================================
 // CONFIGURATION - Gets from config.js
 // =====================================================
+const ANURA_WISP = window.StreamJetWispRouting?.ANURA_WISP || "wss://anura.pro/";
 const WISPCLOUD_WISP = window.StreamJetWispRouting?.DEFAULT_WISP_ENDPOINT ||
     "wss://wispcloud.lucas0li0825.workers.dev/";
+const FASTWISP_WISP = window.StreamJetWispRouting?.FASTWISP_WISP ||
+    "wss://fastwisp.onrender.com/wisp/";
 const INDEX_DEFAULT_WISP = document.querySelector('meta[name="streamjet-default-wisp"]')?.content;
-const DEFAULT_WISP = window.StreamJetWispRouting?.normalizeEndpoint(INDEX_DEFAULT_WISP) ||
-    WISPCLOUD_WISP;
-const WISP_SERVERS = [
-    {
-        name: "Cloudflare Wisp",
-        url: DEFAULT_WISP
-    }
+const DEFAULT_WISP = window.StreamJetWispRouting?.normalizeEndpoint(INDEX_DEFAULT_WISP) || WISPCLOUD_WISP;
+const WISP_SERVERS = window.StreamJetWispRouting?.BUILT_IN_WISP_SERVERS || [
+    { name: "Anura", url: ANURA_WISP },
+    { name: "Cloudflare Wisp", url: WISPCLOUD_WISP },
+    { name: "Render Wisp", url: FASTWISP_WISP }
 ];
+const WISP_FAILOVER_ORDER = window.StreamJetWispRouting?.FAILOVER_ORDER ||
+    [ANURA_WISP, WISPCLOUD_WISP, FASTWISP_WISP];
 const LEGACY_BUILT_IN_WISPS = [
-    "wss://anura.pro/",
-    "wss://fastwisp.onrender.com/wisp/",
     "wss://wisp-js-zls4.onrender.com/wisp/",
     "wss://worker.lucas0li0825.workers.dev/wisp/",
     "wss://my-wisp-iy59.onrender.com/wisp/"
@@ -23,11 +24,11 @@ const LIBCURL_MODULE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcur
 const SCRAMJET_CORE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.js";
 const SCRAMJET_WASM_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.wasm";
 const SCRAMJET_INJECT_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist/controller.inject.js";
-const SERVICE_WORKER_SCRIPT = "sw.js?v=20261225-wisp-session-recovery02";
+const SERVICE_WORKER_SCRIPT = "sw.js?v=20261225-wisp-retry-presets01";
 
 // Migrate previous built-in relay selections to the single Cloudflare default.
 // Custom endpoints remain available only when the user explicitly selected them.
-const WISP_FAILOVER_CONFIG_VERSION = "cloudflare-primary-session-recovery-v10";
+const WISP_FAILOVER_CONFIG_VERSION = "anura-cloudflare-fastwisp-presets-v11";
 const isRetiredFastWispHost = value => {
     try {
         const hostname = new URL(value).hostname.toLowerCase();
@@ -227,6 +228,112 @@ function pingWispServer(url, timeout = 2000) {
             finish(false);
         }
     });
+}
+
+
+// Background probes are deliberately sparse and serialized. The failover
+// priority is Anura -> Cloudflare Wisp -> Render Wisp.
+const WISP_BACKGROUND_PING_INTERVAL_MS = 60_000;
+const WISP_BACKGROUND_PING_TIMEOUT_MS = 3_500;
+const WISP_FAILOVER_MISSES_BEFORE_SWITCH = 2;
+let wispHealthMonitor = null;
+let wispHealthCheckInProgress = false;
+let wispFailoverPromise = null;
+
+async function switchToNextAvailableWisp(reason) {
+    if (localStorage.getItem("wispAutoswitch") === "false") return false;
+    if (wispFailoverPromise) return wispFailoverPromise;
+
+    const failedUrl = getSavedWispUrl();
+    const candidates = window.StreamJetWispRouting?.getFailoverCandidates(failedUrl) ||
+        WISP_FAILOVER_ORDER.filter(url => url !== failedUrl);
+
+    wispFailoverPromise = (async () => {
+        for (const candidateUrl of candidates) {
+            if (getSavedWispUrl() !== failedUrl) return false;
+            console.info("[StreamJet auto-switch] Checking next Wisp preset:", candidateUrl);
+            const result = await pingWispServer(candidateUrl, 5_000);
+            if (!result.success || getSavedWispUrl() !== failedUrl) continue;
+
+            localStorage.setItem("proxServer", candidateUrl);
+            localStorage.removeItem("wispManualSelection");
+            console.warn("[StreamJet auto-switch] Selected Wisp did not respond; switching preset:", {
+                from: failedUrl,
+                to: candidateUrl,
+                reason: String(reason || "selected Wisp unavailable")
+            });
+            notify("warning", "Wisp server changed",
+                "The selected server did not respond. StreamJet switched to " +
+                getWispServerName(candidateUrl) + ".");
+            location.reload();
+            return true;
+        }
+
+        console.warn("[StreamJet auto-switch] No alternate built-in Wisp preset responded.", reason);
+        return false;
+    })();
+
+    try {
+        return await wispFailoverPromise;
+    } finally {
+        wispFailoverPromise = null;
+    }
+}
+
+async function initializeWithBestServer() {
+    if (localStorage.getItem("wispAutoswitch") === "false") return false;
+    const selectedUrl = getSavedWispUrl();
+    const selected = await pingWispServer(selectedUrl, WISP_BACKGROUND_PING_TIMEOUT_MS);
+    if (selected.success) {
+        console.info("[StreamJet startup] Selected Wisp passed its WebSocket probe:", selectedUrl);
+        return false;
+    }
+    console.warn("[StreamJet startup] Selected Wisp failed its initial probe; checking failover presets.");
+    return switchToNextAvailableWisp("selected Wisp failed its startup health check");
+}
+
+function startWispHealthMonitor() {
+    if (wispHealthMonitor) clearInterval(wispHealthMonitor);
+    if (localStorage.getItem("wispAutoswitch") === "false") return;
+
+    let consecutiveFailures = 0;
+    const check = async () => {
+        if (wispHealthCheckInProgress || document.visibilityState === "hidden" ||
+            localStorage.getItem("wispAutoswitch") === "false") return;
+
+        wispHealthCheckInProgress = true;
+        const checkedUrl = getSavedWispUrl();
+        try {
+            const result = await pingWispServer(checkedUrl, WISP_BACKGROUND_PING_TIMEOUT_MS);
+            if (getSavedWispUrl() !== checkedUrl) {
+                consecutiveFailures = 0;
+                return;
+            }
+            if (result.success) {
+                consecutiveFailures = 0;
+                return;
+            }
+
+            consecutiveFailures++;
+            console.warn("[StreamJet health] Selected Wisp missed a background ping:", {
+                endpoint: checkedUrl,
+                failures: consecutiveFailures,
+                threshold: WISP_FAILOVER_MISSES_BEFORE_SWITCH
+            });
+            if (consecutiveFailures >= WISP_FAILOVER_MISSES_BEFORE_SWITCH) {
+                consecutiveFailures = 0;
+                await switchToNextAvailableWisp("selected Wisp missed two background health checks");
+            }
+        } finally {
+            wispHealthCheckInProgress = false;
+        }
+    };
+
+    wispHealthMonitor = setInterval(check, WISP_BACKGROUND_PING_INTERVAL_MS);
+    window.addEventListener("pagehide", () => {
+        if (wispHealthMonitor) clearInterval(wispHealthMonitor);
+        wispHealthMonitor = null;
+    }, { once: true });
 }
 
 // =====================================================
@@ -1327,63 +1434,84 @@ function openSettings() {
 
 // Built with the DOM (textContent + listeners) so server names/URLs can't inject HTML or JS
 function renderServerList() {
-    const list = document.getElementById('server-list');
-    list.innerHTML = '';
+    const list = document.getElementById("server-list");
+    list.replaceChildren();
 
-    const currentUrl = localStorage.getItem('proxServer') ?? DEFAULT_WISP;
+    const currentUrl = localStorage.getItem("proxServer") ?? DEFAULT_WISP;
     const allWisps = getAllWispServers();
 
     allWisps.forEach((server, index) => {
         const isActive = server.url === currentUrl;
         const isCustom = index >= WISP_SERVERS.length;
-
-        const item = document.createElement('div');
-        item.className = `wisp-option ${isActive ? 'active' : ''}`;
+        const item = document.createElement("div");
+        item.className = "wisp-option " + (isActive ? "active" : "");
         item.dataset.url = server.url;
 
-        const header = document.createElement('div');
-        header.className = 'wisp-option-header';
-
-        const nameEl = document.createElement('div');
-        nameEl.className = 'wisp-option-name';
+        const header = document.createElement("div");
+        header.className = "wisp-option-header";
+        const nameEl = document.createElement("div");
+        nameEl.className = "wisp-option-name";
         nameEl.appendChild(document.createTextNode(server.name));
         if (isActive) {
-            const check = document.createElement('i');
-            check.className = 'fa-solid fa-check';
-            check.style.cssText = 'margin-left:8px;font-size:0.7em;color:var(--blue)';
+            const check = document.createElement("i");
+            check.className = "fa-solid fa-check";
+            check.style.cssText = "margin-left:8px;font-size:0.7em;color:var(--blue)";
             nameEl.appendChild(check);
         }
 
-        const status = document.createElement('div');
-        status.className = 'server-status';
-        const ping = document.createElement('span');
-        ping.className = 'ping-text';
-        ping.textContent = '...';
-        const dot = document.createElement('div');
-        dot.className = 'status-indicator';
+        const status = document.createElement("div");
+        status.className = "server-status";
+        const ping = document.createElement("span");
+        ping.className = "ping-text";
+        ping.textContent = "...";
+        const dot = document.createElement("div");
+        dot.className = "status-indicator";
         status.append(ping, dot);
 
         if (isCustom) {
-            const del = document.createElement('button');
-            del.className = 'delete-wisp-btn';
+            const del = document.createElement("button");
+            del.className = "delete-wisp-btn";
             del.innerHTML = "<i class='fa-solid fa-trash'></i>";
-            del.onclick = (e) => { e.stopPropagation(); deleteCustomWisp(server.url); };
+            del.onclick = event => {
+                event.stopPropagation();
+                deleteCustomWisp(server.url);
+            };
             status.appendChild(del);
         }
 
         header.append(nameEl, status);
-
-        const urlEl = document.createElement('div');
-        urlEl.className = 'wisp-option-url';
+        const urlEl = document.createElement("div");
+        urlEl.className = "wisp-option-url";
         urlEl.textContent = server.url;
-
         item.append(header, urlEl);
         item.onclick = () => setWisp(server.url);
         list.appendChild(item);
         checkServerHealth(server.url, item);
     });
 
-
+    const autoswitch = localStorage.getItem("wispAutoswitch") !== "false";
+    const toggle = document.createElement("div");
+    toggle.className = "wisp-option";
+    toggle.style.cssText = "margin-top:10px;cursor:pointer;";
+    toggle.innerHTML = `
+        <div class="wisp-option-header" style="justify-content:space-between;">
+            <div class="wisp-option-name">
+                <i class="fa-solid fa-rotate" style="margin-right:8px"></i>
+                Automatic failover (Anura → Cloudflare → Render)
+            </div>
+            <div class="toggle-switch ${autoswitch ? "active" : ""}" id="autoswitch-toggle">
+                <div class="toggle-knob"></div>
+            </div>
+        </div>
+    `;
+    toggle.onclick = () => {
+        const enabled = localStorage.getItem("wispAutoswitch") === "false";
+        localStorage.setItem("wispAutoswitch", String(enabled));
+        notify("success", "Settings Saved",
+            "Automatic Wisp failover " + (enabled ? "enabled" : "disabled") + ".");
+        location.reload();
+    };
+    list.appendChild(toggle);
 }
 
 async function saveCustomWisp() {
@@ -1690,6 +1818,9 @@ document.addEventListener('DOMContentLoaded', async function () {
     showWispConnectionNotice("connecting", initiallySelectedWisp);
 
     try {
+        if (await initializeWithBestServer()) return;
+        startWispHealthMonitor();
+
         if (!("serviceWorker" in navigator)) {
             throw new Error("This browser does not support service workers, which are required for proxied pages.");
         }
@@ -1736,5 +1867,7 @@ document.addEventListener('DOMContentLoaded', async function () {
             getSavedWispUrl(),
             String(err?.message ?? err ?? "An unknown startup error occurred.")
         );
+        void switchToNextAvailableWisp("selected Wisp transport initialization failed")
+            .catch(error => console.warn("[StreamJet auto-switch] Startup failover failed:", error));
     }
 });

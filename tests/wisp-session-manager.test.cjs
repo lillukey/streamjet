@@ -231,3 +231,30 @@ test("Curl 35 on one host does not contribute to the cross-host recovery thresho
   assert.equal(rotating.generation, 0);
   assert.equal(instances.length, 1);
 });
+
+
+test("Curl 55 during a request rotates the Wisp session and retries on the new generation", async () => {
+  const { MockClient, instances } = makeFactory(index => makeClient({
+    request(remote) {
+      this.requestCalls = (this.requestCalls || 0) + 1;
+      if (index === 0) {
+        const error = new TypeError("Request failed with error code 55: Failed sending data to the peer");
+        error.code = 55;
+        throw error;
+      }
+      return { status: 200, body: null, generation: index, host: remote.hostname };
+    }
+  }));
+  const first = new MockClient({ wisp: Policy.DEFAULT_WISP_ENDPOINT });
+  const rotating = new RotatingWispClient(first, Policy.DEFAULT_WISP_ENDPOINT, MockClient);
+  await rotating.init();
+  const response = await rotating.request(
+    new URL("https://files.crazygames.com/Build/game.data.br"), "GET", null, [], undefined
+  );
+  assert.equal(rotating.generation, 1);
+  assert.equal(instances.length, 2);
+  assert.equal(instances[0].requestCalls, 1);
+  assert.equal(instances[1].requestCalls, 1);
+  assert.equal(response.status, 200);
+  assert.equal(response.generation, 1);
+});

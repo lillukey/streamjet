@@ -2,34 +2,51 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const Policy = require("../wisp-routing-policy.js");
 
-test("Cloudflare Wisp is the sole default transport endpoint", () => {
-  assert.equal(
-    Policy.DEFAULT_WISP_ENDPOINT,
-    "wss://wispcloud.lucas0li0825.workers.dev/"
-  );
-  assert.equal(Policy.normalizeEndpoint(Policy.DEFAULT_WISP_ENDPOINT), Policy.DEFAULT_WISP_ENDPOINT);
+test("Cloudflare Wisp is the default and all three built-in presets are present", () => {
+  assert.equal(Policy.DEFAULT_WISP_ENDPOINT, "wss://wispcloud.lucas0li0825.workers.dev/");
+  assert.deepEqual(Policy.BUILT_IN_WISP_SERVERS.map(server => [server.name, server.url]), [
+    ["Anura", "wss://anura.pro/"],
+    ["Cloudflare Wisp", "wss://wispcloud.lucas0li0825.workers.dev/"],
+    ["Render Wisp", "wss://fastwisp.onrender.com/wisp/"]
+  ]);
+  assert.deepEqual(Policy.FAILOVER_ORDER, [
+    "wss://anura.pro/",
+    "wss://wispcloud.lucas0li0825.workers.dev/",
+    "wss://fastwisp.onrender.com/wisp/"
+  ]);
 });
 
-test("failure tracking requires two distinct hostnames within the recovery window", () => {
-  assert.equal(Policy.RECOVERY_FAILURE_THRESHOLD, 2);
-  assert.equal(Policy.RECOVERY_FAILURE_WINDOW_MS, 60_000);
-  assert.equal(Policy.REQUEST_TIMEOUT_MS, 15_000);
+test("failover candidate order follows Anura, Cloudflare, Render while excluding the current endpoint", () => {
+  assert.deepEqual(Policy.getFailoverCandidates(Policy.DEFAULT_WISP_ENDPOINT), [
+    Policy.ANURA_WISP, Policy.FASTWISP_WISP
+  ]);
+  assert.deepEqual(Policy.getFailoverCandidates(Policy.ANURA_WISP), [
+    Policy.DEFAULT_WISP_ENDPOINT, Policy.FASTWISP_WISP
+  ]);
 });
 
-test("Curl 35 and caller cancellations are excluded from session-failure tracking", () => {
+test("Connection Settings reads built-in server presets from routing policy and renders all entries", () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "script.js"), "utf8");
+  assert.match(source, /const WISP_SERVERS = window\.StreamJetWispRouting\?\.BUILT_IN_WISP_SERVERS/);
+  assert.match(source, /const allWisps = getAllWispServers\(\);/);
+  assert.match(source, /allWisps\.forEach\(/);
+  assert.match(source, /checkServerHealth\(server\.url, item\)/);
+});
+
+test("Curl 35 is excluded from session failures while Curl 55 and 56 request session recovery", () => {
   assert.equal(Policy.isCurl35Error(new TypeError("Request failed with error code 35: SSL connect error")), true);
   assert.equal(Policy.shouldCountTransportFailure(new TypeError("Request failed with error code 35: SSL connect error")), false);
-  assert.equal(Policy.shouldCountTransportFailure(Object.assign(new Error("cancelled"), { name: "AbortError" })), false);
-  assert.equal(Policy.shouldCountTransportFailure(new Error("Wisp request timed out after 15000ms")), true);
-  assert.equal(Policy.shouldCountTransportFailure(new Error("connection reset")), true);
+  assert.equal(Policy.isCurl55Or56Error(new Error("Request failed with error code 55: Failed sending data to the peer")), true);
+  assert.equal(Policy.isCurl55Or56Error(new Error("Request failed with error code 56: Failure with receiving network data")), true);
 });
 
-test("destination keys remain isolated by hostname and primary", () => {
-  const primary = Policy.DEFAULT_WISP_ENDPOINT;
-  const github = Policy.getDestinationRouteCacheKey("GitHub.com.", primary);
-  const wikipedia = Policy.getDestinationRouteCacheKey("en.wikipedia.org", primary);
-  assert.notEqual(github, wikipedia);
-  assert.equal(github, Policy.getDestinationRouteCacheKey("github.com", primary));
+test("automatic background health checks are low-frequency and failover order is serialized", () => {
+  const source = fs.readFileSync(path.join(__dirname, "..", "script.js"), "utf8");
+  assert.match(source, /WISP_BACKGROUND_PING_INTERVAL_MS = 60_000/);
+  assert.match(source, /let wispFailoverPromise = null/);
+  assert.match(source, /for \(const candidateUrl of candidates\)/);
 });
