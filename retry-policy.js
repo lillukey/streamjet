@@ -12,9 +12,9 @@
     seen.add(error);
     if (typeof error === "string") {
       const patterns = {
-        35: /error\\s+code\\s*[:=]?\\s*35\\b|SSL connect error/i,
-        55: /error\\s+code\\s*[:=]?\\s*55\\b|failed sending data to the peer/i,
-        56: /error\\s+code\\s*[:=]?\\s*56\\b|failure with receiving network data/i
+        35: /error\s+code\s*[:=]?\s*35\b|SSL connect error/i,
+        55: /error\s+code\s*[:=]?\s*55\b|failed sending data to the peer/i,
+        56: /error\s+code\s*[:=]?\s*56\b|failure with receiving network data/i
       };
       return patterns[code]?.test(error) || false;
     }
