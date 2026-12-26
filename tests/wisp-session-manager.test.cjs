@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const Policy = require("../wisp-routing-policy.js");
 const { RotatingWispClient, isSessionRotationError } = require("../wisp-session-manager.js");
 
 function makeClient({ request, connect, init } = {}) {
@@ -166,4 +167,67 @@ test("a rejected first initialization can be attempted again", async () => {
   await rotating.init();
   assert.equal(first.initCalls, 2);
   assert.equal(rotating.ready, true);
+});
+
+
+test("two consecutive failures across distinct hosts rotate the session and the third host succeeds", async () => {
+  const { MockClient, instances } = makeFactory(index => makeClient({
+    request(remote) {
+      if (index === 0 && remote.hostname === "cdn.discordapp.com") {
+        throw new Error("Wisp request timed out after 15000ms.");
+      }
+      if (index === 0 && remote.hostname === "github.com") {
+        throw new Error("connection reset while reading destination response");
+      }
+      return { status: 200, body: null, generation: index };
+    }
+  }));
+  const first = new MockClient({ wisp: Policy.DEFAULT_WISP_ENDPOINT });
+  const rotating = new RotatingWispClient(first, Policy.DEFAULT_WISP_ENDPOINT, MockClient);
+  await rotating.init();
+
+  await assert.rejects(
+    rotating.request(new URL("https://cdn.discordapp.com/asset.js"), "GET", null, [], undefined),
+    /timed out after 15000ms/
+  );
+  assert.equal(rotating.generation, 0, "one failed hostname must not rotate the session");
+
+  await assert.rejects(
+    rotating.request(new URL("https://github.com/"), "GET", null, [], undefined),
+    /connection reset/
+  );
+  assert.equal(rotating.generation, 1, "the second distinct failed hostname rotates the session");
+  assert.equal(instances.length, 2);
+
+  const third = await rotating.request(
+    new URL("https://en.wikipedia.org/"), "GET", null, [], undefined
+  );
+  assert.equal(third.status, 200);
+  assert.equal(third.generation, 1);
+  assert.equal(rotating.generation, 1);
+});
+
+test("Curl 35 on one host does not contribute to the cross-host recovery threshold", async () => {
+  const { MockClient, instances } = makeFactory(index => makeClient({
+    request(remote) {
+      if (index === 0 && remote.hostname === "misconfigured.example") {
+        throw new TypeError("Request failed with error code 35: SSL connect error");
+      }
+      return { status: 200, body: null, generation: index };
+    }
+  }));
+  const first = new MockClient({ wisp: Policy.DEFAULT_WISP_ENDPOINT });
+  const rotating = new RotatingWispClient(first, Policy.DEFAULT_WISP_ENDPOINT, MockClient);
+  await rotating.init();
+
+  await assert.rejects(
+    rotating.request(new URL("https://misconfigured.example/"), "GET", null, [], undefined),
+    /error code 35/
+  );
+  const healthy = await rotating.request(
+    new URL("https://github.com/"), "GET", null, [], undefined
+  );
+  assert.equal(healthy.generation, 0);
+  assert.equal(rotating.generation, 0);
+  assert.equal(instances.length, 1);
 });

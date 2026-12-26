@@ -1,101 +1,33 @@
 // =====================================================
 // CONFIGURATION - Gets from config.js
 // =====================================================
-const ANURA_WISP = "wss://anura.pro/";
-const FASTWISP_WISP = "wss://fastwisp.onrender.com/wisp/";
-const WISPCLOUD_WISP = "wss://wispcloud.lucas0li0825.workers.dev/";
-
-// Retained only to migrate old saved server selections; these are no longer
-// presented as separate choices in the server picker.
-const LEGACY_BUILT_IN_WISPS = [
-  "wss://wisp-js-zls4.onrender.com/wisp/",
-  "wss://worker.lucas0li0825.workers.dev/wisp/",
-  "wss://my-wisp-iy59.onrender.com/wisp/"
-];
-const DEFAULT_WISP = ANURA_WISP;
+const WISPCLOUD_WISP = window.StreamJetWispRouting?.DEFAULT_WISP_ENDPOINT ||
+    "wss://wispcloud.lucas0li0825.workers.dev/";
+const INDEX_DEFAULT_WISP = document.querySelector('meta[name="streamjet-default-wisp"]')?.content;
+const DEFAULT_WISP = window.StreamJetWispRouting?.normalizeEndpoint(INDEX_DEFAULT_WISP) ||
+    WISPCLOUD_WISP;
 const WISP_SERVERS = [
-  {
-    name: "Anura",
-    url: ANURA_WISP
-  },
-  {
-    name: "Render Wisp",
-    url: FASTWISP_WISP
-  },
-  {
-    name: "Cloudflare Wisp",
-    url: WISPCLOUD_WISP
-  }
+    {
+        name: "Cloudflare Wisp",
+        url: DEFAULT_WISP
+    }
+];
+const LEGACY_BUILT_IN_WISPS = [
+    "wss://anura.pro/",
+    "wss://fastwisp.onrender.com/wisp/",
+    "wss://wisp-js-zls4.onrender.com/wisp/",
+    "wss://worker.lucas0li0825.workers.dev/wisp/",
+    "wss://my-wisp-iy59.onrender.com/wisp/"
 ];
 const LIBCURL_MODULE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcurl-transport@2.0.6/dist/index.mjs";
 const SCRAMJET_CORE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.js";
 const SCRAMJET_WASM_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.wasm";
 const SCRAMJET_INJECT_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist/controller.inject.js";
-const SERVICE_WORKER_SCRIPT = "sw.js?v=20261224-high-volume-wisp01";
+const SERVICE_WORKER_SCRIPT = "sw.js?v=20261225-wisp-session-recovery01";
 
-// Destination routing decisions survive transport recreation and page reloads.
-// Cache is hostname-based because the same host generally has the same relay reachability.
-// Persistent localStorage namespace: keep unchanged so saved per-host routes survive upgrades.
-// Destination routing preferences are scoped to the selected primary relay.
-const WISP_DESTINATION_CACHE_PREFIX = "staticsj:wisp-destination-route:v3:";
-const WISP_PRIMARY_ROUTE_CACHE_TTL = 10 * 60_000;
-const WISP_FALLBACK_ROUTE_CACHE_TTL = 2 * 60_000;
-const wispDestinationRouteCache = new Map();
-
-function normalizeWispHostname(hostname) {
-    return window.StreamJetWispRouting?.normalizeHostname(hostname) ||
-        String(hostname || "").trim().toLowerCase().replace(/\.$/, "");
-}
-
-function getWispDestinationCacheKey(hostname, primaryUrl) {
-    const key = window.StreamJetWispRouting?.getDestinationRouteCacheKey(hostname, primaryUrl);
-    return key ? WISP_DESTINATION_CACHE_PREFIX + key : null;
-}
-
-function getRememberedWispRoute(hostname, primaryUrl) {
-    const key = getWispDestinationCacheKey(hostname, primaryUrl);
-    if (!key) return null;
-    const memoryEntry = wispDestinationRouteCache.get(key);
-    if (memoryEntry) {
-        if (memoryEntry.expiresAt > Date.now()) return memoryEntry.route;
-        wispDestinationRouteCache.delete(key);
-    }
-    try {
-        const stored = JSON.parse(localStorage.getItem(key) || "null");
-        if (stored && stored.expiresAt > Date.now() &&
-            (stored.route === "primary" || stored.route === "fallback")) {
-            wispDestinationRouteCache.set(key, stored);
-            return stored.route;
-        }
-        localStorage.removeItem(key);
-    } catch (error) {
-        console.warn("[StreamJet routing] Could not read destination route cache:", error);
-    }
-    return null;
-}
-
-function rememberWispRoute(hostname, route, primaryUrl) {
-    const key = getWispDestinationCacheKey(hostname, primaryUrl);
-    if (!key || !["primary", "fallback"].includes(route)) return;
-    const ttl = route === "fallback" ? WISP_FALLBACK_ROUTE_CACHE_TTL : WISP_PRIMARY_ROUTE_CACHE_TTL;
-    const entry = { route, expiresAt: Date.now() + ttl };
-    wispDestinationRouteCache.set(key, entry);
-    try { localStorage.setItem(key, JSON.stringify(entry)); }
-    catch (error) { console.warn("[StreamJet routing] Could not persist route cache:", error); }
-}
-
-function forgetWispRoute(hostname, primaryUrl) {
-    const key = getWispDestinationCacheKey(hostname, primaryUrl);
-    if (!key) return;
-    wispDestinationRouteCache.delete(key);
-    try { localStorage.removeItem(key); } catch {}
-}
-
-// Apply the three independent server choices once. Preserve selections that
-// still exist; migrate only obsolete built-in endpoints to Anura.
-const WISP_FAILOVER_CONFIG_VERSION = "anura-render-cloudflare-separate-fallbacks-v9";
-const previousBuiltInWisps = LEGACY_BUILT_IN_WISPS;
-const PREVIOUS_FASTWISP_ROOT_URL = "wss://fastwisp.onrender.com/";
+// Migrate previous built-in relay selections to the single Cloudflare default.
+// Custom endpoints remain available only when the user explicitly selected them.
+const WISP_FAILOVER_CONFIG_VERSION = "cloudflare-primary-session-recovery-v10";
 const isRetiredFastWispHost = value => {
     try {
         const hostname = new URL(value).hostname.toLowerCase();
@@ -106,11 +38,10 @@ const isRetiredFastWispHost = value => {
 };
 if (localStorage.getItem("wispFailoverConfig") !== WISP_FAILOVER_CONFIG_VERSION) {
     const savedWisp = localStorage.getItem("proxServer");
-    if (savedWisp === PREVIOUS_FASTWISP_ROOT_URL) {
-        // The previous release used FastWisp's root path; migrate it to /wisp/.
-        localStorage.setItem("proxServer", FASTWISP_WISP);
-    } else if (!savedWisp || previousBuiltInWisps.includes(savedWisp) || isRetiredFastWispHost(savedWisp)) {
+    if (!savedWisp || LEGACY_BUILT_IN_WISPS.includes(savedWisp) ||
+        savedWisp === "wss://fastwisp.onrender.com/" || isRetiredFastWispHost(savedWisp)) {
         localStorage.setItem("proxServer", DEFAULT_WISP);
+        localStorage.removeItem("wispManualSelection");
     }
     localStorage.setItem("wispFailoverConfig", WISP_FAILOVER_CONFIG_VERSION);
 }
@@ -149,7 +80,7 @@ function getSavedWispUrl() {
         if (normalized !== saved) localStorage.setItem("proxServer", normalized);
         return normalized;
     } catch (error) {
-        console.warn("[StreamJet startup] Invalid saved Wisp URL; restoring Anura:", error);
+        console.warn("[StreamJet startup] Invalid saved Wisp URL; restoring Cloudflare Wisp:", error);
         localStorage.setItem("proxServer", DEFAULT_WISP);
         localStorage.removeItem("wispManualSelection");
         return DEFAULT_WISP;
@@ -164,10 +95,6 @@ const getStoredWisps = () => {
 // Helper to get all servers (config + custom)
 function getAllWispServers() {
     return [...WISP_SERVERS, ...getStoredWisps()];
-}
-// Servers that auto-switch is allowed to pick (skips manual-only ones)
-function getAutoSwitchServers() {
-    return getAllWispServers().filter(s => !s.manualOnly);
 }
 const getActiveTab = () => tabs.find(t => t.id === activeTabId);
 
@@ -302,162 +229,12 @@ function pingWispServer(url, timeout = 2000) {
     });
 }
 
-// Warm the Render Wisp backup while Anura is selected, or the selected
-// Render Wisp itself. This never changes the user's selected server.
-let renderWakeupInProgress = false;
-function startRenderWakeup() {
-    const selectedUrl = getSavedWispUrl();
-    const fallbackUrl = window.StreamJetWispRouting?.getBuiltInFallbackWispUrl(
-        selectedUrl,
-        { anura: ANURA_WISP, render: FASTWISP_WISP, cloudflare: WISPCLOUD_WISP }
-    );
-    const renderUrl = selectedUrl === FASTWISP_WISP || fallbackUrl === FASTWISP_WISP
-        ? FASTWISP_WISP
-        : null;
-    if (!renderUrl) return;
-
-    const wake = async () => {
-        if (renderWakeupInProgress || document.visibilityState === "hidden") return;
-        renderWakeupInProgress = true;
-        try {
-            const result = await pingWispServer(renderUrl, 65_000);
-            if (result.success) {
-                console.info("[StreamJet Render] Relay warm-up passed:", renderUrl, result.latency + "ms");
-            } else {
-                console.info("[StreamJet Render] Relay has not responded yet:", renderUrl);
-            }
-        } finally {
-            renderWakeupInProgress = false;
-        }
-    };
-
-    wake();
-    const interval = setInterval(wake, 60_000);
-    window.addEventListener("pagehide", () => clearInterval(interval), { once: true });
-}
-
-// Find the best (fastest working) server from the list
-async function findBestWispServer(servers, currentUrl) {
-    if (!servers || servers.length === 0) return currentUrl;
-
-    const results = await Promise.all(servers.map(s => pingWispServer(s.url, 2000)));
-    const working = results
-        .filter(r => r.success)
-        .sort((a, b) => a.latency - b.latency);
-
-    if (working.length > 0) return working[0].url;
-    return currentUrl || servers[0]?.url;
-}
-
-// Anura is preferred; if it is unavailable, select Render Wisp. Never auto-failback.
-let anuraBackupCheckPromise = null;
-
-async function switchFromAnuraToRenderWisp(reason) {
-    if (localStorage.getItem('wispAutoswitch') === 'false') return false;
-    if (getSavedWispUrl() !== ANURA_WISP) return false;
-    if (anuraBackupCheckPromise) return anuraBackupCheckPromise;
-
-    const beganBeforeInitialConnection = !initialWispHandshakeSucceeded;
-    anuraBackupCheckPromise = (async () => {
-        if (!sharedScramjetReady) {
-            showWispConnectionNotice(
-                "connecting",
-                FASTWISP_WISP,
-                "Anura did not respond. Checking the separate Render Wisp backup…"
-            );
-        }
-
-        // Render may need time to wake from sleep; do this in the background
-        // so the browser interface is never held back by the backup probe.
-        const backup = await pingWispServer(FASTWISP_WISP, 65000);
-        if (!backup.success) {
-            console.warn("[StreamJet auto-switch] Anura is unavailable and Render Wisp did not pass its WebSocket check.", reason);
-            return false;
-        }
-        if (beganBeforeInitialConnection && initialWispHandshakeSucceeded) {
-            console.info("[StreamJet auto-switch] Keeping Anura because its real transport connected during the backup check.");
-            return false;
-        }
-
-        localStorage.setItem("proxServer", FASTWISP_WISP);
-        localStorage.removeItem("wispManualSelection");
-        console.warn("[StreamJet auto-switch] Anura unavailable; switching to standalone Render Wisp. No automatic failback.", reason);
-        notify('warning', 'Switched to Render Wisp', 'Anura is unavailable. Using the separate Render Wisp server.');
-        location.reload();
-        return true;
-    })();
-
-    try {
-        return await anuraBackupCheckPromise;
-    } finally {
-        anuraBackupCheckPromise = null;
-    }
-}
-
-// Check Anura at startup. Render Wisp and Cloudflare Wisp remain independent
-// choices; the Render-to-Cloudflare fallback is handled by their paired transport.
-async function initializeWithBestServer() {
-    if (localStorage.getItem('wispAutoswitch') === 'false') return;
-    const currentUrl = getSavedWispUrl();
-
-    if (currentUrl === FASTWISP_WISP) return;
-    if (currentUrl !== ANURA_WISP) return;
-
-    const primary = await pingWispServer(ANURA_WISP, 4000);
-    if (primary.success) {
-        console.info("[StreamJet startup] Anura is available:", primary.latency + "ms");
-        return;
-    }
-
-    console.warn("[StreamJet startup] Anura did not respond; checking Render Wisp in the background.");
-    void switchFromAnuraToRenderWisp("Anura failed its startup WebSocket health check")
-        .catch(error => console.warn("[StreamJet auto-switch] Backup check failed:", error));
-}
-
-// Monitor only Anura while it is selected. Two consecutive failures avoid
-// switching on a single transient health-check miss. Once switched, stay on
-// Render Wisp until the user manually selects another server.
-let anuraHealthMonitor = null;
-function startAnuraHealthMonitor() {
-    if (anuraHealthMonitor) clearInterval(anuraHealthMonitor);
-    if (localStorage.getItem('wispAutoswitch') === 'false') return;
-    let consecutiveFailures = 0;
-
-    const check = async () => {
-        if (document.visibilityState === "hidden" ||
-            getSavedWispUrl() !== ANURA_WISP ||
-            localStorage.getItem('wispAutoswitch') === 'false') return;
-
-        const result = await pingWispServer(ANURA_WISP, 4000);
-        if (getSavedWispUrl() !== ANURA_WISP) return;
-
-        if (result.success) {
-            consecutiveFailures = 0;
-            return;
-        }
-
-        consecutiveFailures++;
-        console.warn("[StreamJet auto-switch] Anura health check failed:", consecutiveFailures, "/ 2");
-        if (consecutiveFailures >= 2) {
-            await switchFromAnuraToRenderWisp("Anura failed two consecutive health checks");
-        }
-    };
-
-    anuraHealthMonitor = setInterval(check, 20000);
-    window.addEventListener("pagehide", () => {
-        if (anuraHealthMonitor) clearInterval(anuraHealthMonitor);
-        anuraHealthMonitor = null;
-    }, { once: true });
-}
-
 // =====================================================
 // BROWSER STATE
 // =====================================================
 let sharedScramjet = null;   // Scramjet 2.x Controller shared by browser tabs
 let sharedScramjetReady = false;
-let initialWispHandshakeSucceeded = false;
 let LibcurlClient = null;
-let FallbackLibcurlClient = null;
 let swRegistration = null;
 
 let tabs = [];
@@ -479,15 +256,6 @@ async function loadTransportModule() {
     return LibcurlClient;
 }
 
-async function loadFallbackTransportModule() {
-    if (FallbackLibcurlClient) return FallbackLibcurlClient;
-    const module = await import(`${LIBCURL_MODULE_URL}?runtime=pair-fallback`);
-    FallbackLibcurlClient = module.default;
-    if (typeof FallbackLibcurlClient !== "function") {
-        throw new Error("The fallback Libcurl transport module did not export its default client.");
-    }
-    return FallbackLibcurlClient;
-}
 
 function createRotatingWispClient(Client, wispUrl) {
     const manager = window.StreamJetWispSession;
@@ -501,402 +269,13 @@ function createRotatingWispClient(Client, wispUrl) {
     );
 }
 
-class WispFailoverTransport {
-    constructor(primary, primaryUrl, fallbackUrl) {
-        this.primary = primary;
-        this.primaryUrl = primaryUrl;
-        this.fallbackUrl = fallbackUrl;
-        this.primaryReady = null;
-        this.fallbackPromise = null;
-        this.getFallback().catch(() => {});
-    }
-
-    get ready() {
-        return Boolean(this.primary?.ready);
-    }
-
-    init() {
-        if (!this.primaryReady) {
-            this.primaryReady = Promise.resolve()
-                .then(() => this.primary.init())
-                .catch(error => {
-                    this.primaryReady = null;
-                    throw error;
-                });
-        }
-        return this.primaryReady;
-    }
-
-    async getFallback() {
-        if (!this.fallbackPromise) {
-            this.fallbackPromise = (async () => {
-                const FallbackClient = await loadFallbackTransportModule();
-                const client = createRotatingWispClient(FallbackClient, this.fallbackUrl);
-                await withInitializationTimeout(client.init(), 18_000, "Backup Wisp initialization");
-                console.info("[StreamJet failover] Backup ready:", this.fallbackUrl);
-                return client;
-            })().catch(error => {
-                this.fallbackPromise = null;
-                console.warn("[StreamJet failover] Backup initialization failed:", error);
-                throw error;
-            });
-        }
-        return this.fallbackPromise;
-    }
-
-    async requestOnRoute(route, remote, method, body, headers, signal) {
-        const controller = new AbortController();
-        const abortFromCaller = () => controller.abort(signal?.reason);
-        if (signal?.aborted) controller.abort(signal.reason);
-        else signal?.addEventListener("abort", abortFromCaller, { once: true });
-
-        const timeoutMs = route === "fallback" ? 25_000 : 15_000;
-        let timer = null;
-        const operation = (async () => {
-            const client = route === "fallback" ? await this.getFallback() : this.primary;
-            if (route === "primary") {
-                await withInitializationTimeout(this.init(), 12_000, "Primary Wisp initialization");
-            }
-            return client.request(remote, method, body, headers, controller.signal);
-        })();
-        const timeout = new Promise((_, reject) => {
-            timer = setTimeout(() => {
-                const error = new Error(route + " Wisp request timed out after " + timeoutMs + "ms.");
-                controller.abort(error);
-                reject(error);
-            }, timeoutMs);
-        });
-
-        try {
-            return await Promise.race([operation, timeout]);
-        } catch (error) {
-            controller.abort(error);
-            throw error;
-        } finally {
-            clearTimeout(timer);
-            signal?.removeEventListener("abort", abortFromCaller);
-        }
-    }
-
-    responseHeader(headers, name) {
-        const target = String(name).toLowerCase();
-        if (Array.isArray(headers)) {
-            const entry = headers.find(item =>
-                Array.isArray(item) && String(item[0] || "").toLowerCase() === target
-            );
-            return entry ? String(entry[1] ?? "") : "";
-        }
-        if (headers && typeof headers.get === "function") return String(headers.get(target) || "");
-        if (headers && typeof headers === "object") {
-            const entry = Object.entries(headers).find(([key]) => String(key).toLowerCase() === target);
-            return entry ? String(entry[1] ?? "") : "";
-        }
-        return "";
-    }
-
-    headersForRetry(headers) {
-        if (!Array.isArray(headers)) return headers;
-        const remove = new Set(["content-length", "content-range", "etag", "last-modified", "accept-ranges"]);
-        return headers.filter(item =>
-            !Array.isArray(item) || !remove.has(String(item[0] || "").toLowerCase())
-        );
-    }
-
-    wrapFirstByteFailover(response, alternateRoute, remote, method, body, headers, signal, hostname) {
-        if (!response?.body || typeof response.body.getReader !== "function" ||
-            response.status !== 200 ||
-            !window.StreamJetWispRouting?.isReplayableRequest(method, body)) return response;
-
-        let firstReader;
-        try { firstReader = response.body.getReader(); } catch { return response; }
-        const transport = this;
-        const contentType = this.responseHeader(response.headers, "content-type");
-        const encoding = this.responseHeader(response.headers, "content-encoding");
-        let alternateReader = null;
-        let alternateUsed = false;
-        let deliveredBytes = 0;
-        let finished = false;
-
-        const release = () => {
-            if (finished) return;
-            finished = true;
-            try { firstReader.releaseLock(); } catch {}
-            try { alternateReader?.releaseLock(); } catch {}
-        };
-
-        const bodyStream = new ReadableStream({
-            async pull(controller) {
-                const reader = alternateReader || firstReader;
-                try {
-                    const result = await reader.read();
-                    if (result.done) {
-                        controller.close();
-                        release();
-                        return;
-                    }
-                    deliveredBytes += result.value?.byteLength || 0;
-                    controller.enqueue(result.value);
-                } catch (firstError) {
-                    // After bytes reach the page, restarting a response would
-                    // duplicate/corrupt the file. Retry only before byte zero.
-                    if (alternateUsed || deliveredBytes > 0 || signal?.aborted) {
-                        controller.error(firstError);
-                        release();
-                        return;
-                    }
-
-                    alternateUsed = true;
-                    try {
-                        const alternate = await transport.requestOnRoute(
-                            alternateRoute, remote, method, body, headers, signal
-                        );
-                        if (alternate.status !== response.status ||
-                            transport.responseHeader(alternate.headers, "content-type") !== contentType ||
-                            transport.responseHeader(alternate.headers, "content-encoding") !== encoding ||
-                            !alternate.body || typeof alternate.body.getReader !== "function") {
-                            throw new Error("Alternate relay returned an incompatible response.");
-                        }
-                        alternateReader = alternate.body.getReader();
-                        if (hostname) rememberWispRoute(hostname, alternateRoute, transport.primaryUrl);
-                        console.warn("[StreamJet failover] " + hostname +
-                            ": stream failed before its first byte; switched to " + alternateRoute + ".",
-                            firstError);
-
-                        const first = await alternateReader.read();
-                        if (first.done) {
-                            controller.close();
-                            release();
-                        } else {
-                            deliveredBytes += first.value?.byteLength || 0;
-                            controller.enqueue(first.value);
-                        }
-                    } catch (alternateError) {
-                        const combined = new Error(
-                            "The response stream for " + hostname +
-                            " failed before its first byte on both Wisp routes."
-                        );
-                        combined.cause = alternateError;
-                        combined.primaryError = firstError;
-                        controller.error(combined);
-                        release();
-                    }
-                }
-            },
-            async cancel(reason) {
-                try { await firstReader.cancel(reason); } catch {}
-                try { await alternateReader?.cancel(reason); } catch {}
-                release();
-            }
-        });
-
-        return {
-            ...response,
-            headers: this.headersForRetry(response.headers),
-            body: bodyStream
-        };
-    }
-
-    async request(remote, method, body, headers, signal) {
-        const hostname = normalizeWispHostname(remote?.hostname || remote?.host);
-        if (signal?.aborted) {
-            throw signal.reason instanceof Error ? signal.reason :
-                new DOMException("The operation was aborted.", "AbortError");
-        }
-
-        const replayable = Boolean(window.StreamJetWispRouting?.isReplayableRequest(method, body));
-        const preferred = replayable ? getRememberedWispRoute(hostname, this.primaryUrl) : null;
-        const routes = !replayable ? ["primary"] :
-            preferred === "fallback" ? ["fallback", "primary"] : ["primary", "fallback"];
-        const errors = Object.create(null);
-
-        for (let index = 0; index < routes.length; index++) {
-            const route = routes[index];
-            if (signal?.aborted) {
-                throw signal.reason instanceof Error ? signal.reason :
-                    new DOMException("The operation was aborted.", "AbortError");
-            }
-            try {
-                const response = await this.requestOnRoute(route, remote, method, body, headers, signal);
-                if (hostname && replayable) rememberWispRoute(hostname, route, this.primaryUrl);
-                if (replayable && response?.body?.getReader) {
-                    return this.wrapFirstByteFailover(
-                        response,
-                        route === "primary" ? "fallback" : "primary",
-                        remote, method, body, headers, signal, hostname
-                    );
-                }
-                return response;
-            } catch (error) {
-                errors[route] = error;
-                if (signal?.aborted) throw error;
-                if (preferred === "fallback" && route === "fallback") {
-                    forgetWispRoute(hostname, this.primaryUrl);
-                }
-                if (index === 0 && routes.length > 1) {
-                    console.warn("[StreamJet failover] " + (hostname || remote) +
-                        ": " + route + " failed; trying " + routes[index + 1] + ".", error);
-                }
-            }
-        }
-
-        if (!replayable) throw errors.primary;
-        forgetWispRoute(hostname, this.primaryUrl);
-        const primaryError = errors.primary || null;
-        const fallbackError = errors.fallback || null;
-        const combined = new Error(
-            "Request to " + (hostname || remote) +
-            " failed through both " + this.primaryUrl + " and " + this.fallbackUrl + "."
-        );
-        combined.cause = fallbackError || primaryError;
-        combined.primaryError = primaryError;
-        combined.fallbackError = fallbackError;
-        throw combined;
-    }
-
-    async meta(...args) {
-        await this.init();
-        return this.primary.meta(...args);
-    }
-
-    connect(url, protocols, requestHeaders, onopen, onmessage, onclose, onerror) {
-        let activePair = null;
-        let activeAttempt = 0;
-        let opened = false;
-        let closed = false;
-        let fallbackStarted = false;
-        let failureReported = false;
-        let connectTimer = null;
-        const pendingData = [];
-        let pendingBytes = 0;
-        const maxPendingBytes = 1024 * 1024;
-
-        const reportFailure = error => {
-            if (failureReported || closed) return;
-            failureReported = true;
-            onerror(String(error || "Proxied WebSocket connection failed."));
-        };
-
-        const startFallback = reason => {
-            if (closed || opened || fallbackStarted) return;
-            fallbackStarted = true;
-            clearTimeout(connectTimer);
-            const previousPair = activePair;
-            activePair = null;
-            activeAttempt++;
-            try { previousPair?.[1](1011, "Primary route failed; trying backup"); } catch {}
-            this.getFallback().then(fallback => {
-                if (!closed) startAttempt(fallback, true);
-            }).catch(error => reportFailure("Backup route could not start: " + error));
-            console.warn("[StreamJet failover] Proxied WebSocket primary failed; trying backup.", reason);
-        };
-
-        const startAttempt = (client, isFallback) => {
-            const attemptId = ++activeAttempt;
-            try {
-                const pair = client.connect(
-                    url, protocols, requestHeaders,
-                    (protocol, extensions) => {
-                        if (closed || attemptId !== activeAttempt) return;
-                        opened = true;
-                        clearTimeout(connectTimer);
-                        onopen(protocol, extensions);
-                        for (const data of pendingData.splice(0)) {
-                            pendingBytes = 0;
-                            try { pair[0](data); } catch (error) { onerror(String(error)); }
-                        }
-                    },
-                    data => {
-                        if (!closed && attemptId === activeAttempt) onmessage(data);
-                    },
-                    (code, reason) => {
-                        if (closed || attemptId !== activeAttempt) return;
-                        clearTimeout(connectTimer);
-                        if (!opened && !isFallback) {
-                            startFallback(reason || "Primary target socket closed before opening");
-                            return;
-                        }
-                        if (!opened && isFallback) {
-                            reportFailure(reason || "Backup target socket closed before opening");
-                            return;
-                        }
-                        onclose(code, reason);
-                    },
-                    error => {
-                        if (closed || attemptId !== activeAttempt) return;
-                        if (!opened && !isFallback) {
-                            startFallback(error || "Primary target socket failed before opening");
-                            return;
-                        }
-                        if (!opened && isFallback) {
-                            reportFailure(error || "Backup target socket failed before opening");
-                            return;
-                        }
-                        onerror(error);
-                    }
-                );
-                activePair = pair;
-                connectTimer = setTimeout(() => {
-                    if (closed || opened || attemptId !== activeAttempt) return;
-                    if (!isFallback) startFallback("Primary target socket timed out");
-                    else reportFailure("Backup target socket timed out");
-                }, isFallback ? 15_000 : 9_000);
-            } catch (error) {
-                if (!isFallback) startFallback(error);
-                else reportFailure(error);
-            }
-        };
-
-        this.init().then(() => {
-            if (!closed) startAttempt(this.primary, false);
-        }).catch(error => startFallback(error));
-
-        return [
-            data => {
-                if (closed) return;
-                const size = typeof data === "string"
-                    ? new TextEncoder().encode(data).byteLength
-                    : data?.byteLength || data?.size || 0;
-                if (!opened || !activePair) {
-                    if (pendingBytes + size > maxPendingBytes) {
-                        reportFailure("Proxied WebSocket buffered more than 1 MiB before connect.");
-                        return;
-                    }
-                    pendingBytes += size;
-                    pendingData.push(data);
-                } else {
-                    activePair[0](data);
-                }
-            },
-            (code, reason) => {
-                if (closed) return;
-                closed = true;
-                clearTimeout(connectTimer);
-                pendingData.length = 0;
-                pendingBytes = 0;
-                try { activePair?.[1](code, reason); } catch {}
-            }
-        ];
-    }
-}
-
 // Retry transient request failures only in sw.js. Keeping one retry owner
 // prevents transport-level retries from multiplying service-worker retries.
 
 async function createWispTransport(wispUrl) {
     const normalizedUrl = normalizeWispUrl(wispUrl);
     const Client = await loadTransportModule();
-    const primary = createRotatingWispClient(Client, normalizedUrl);
-    const fallbackUrl = window.StreamJetWispRouting?.getBuiltInFallbackWispUrl(
-        normalizedUrl,
-        { anura: ANURA_WISP, render: FASTWISP_WISP, cloudflare: WISPCLOUD_WISP }
-    );
-
-    if (!fallbackUrl) return primary;
-    console.info("[StreamJet routing] Configured per-destination Wisp fallback:", {
-        primary: normalizedUrl,
-        fallback: fallbackUrl
-    });
-    return new WispFailoverTransport(primary, normalizedUrl, fallbackUrl);
+    return createRotatingWispClient(Client, normalizedUrl);
 }
 
 // Initialize the selected Libcurl client before browser frames issue navigation
@@ -948,8 +327,8 @@ async function getSharedScramjet(serviceWorker) {
         if (wispUrl === DEFAULT_WISP) throw error;
 
         // A stale or malformed custom URL must never prevent the browser UI
-        // from starting. Restore the known-good default and continue.
-        console.error("[StreamJet startup] Selected Wisp could not be configured; restoring Anura:", error);
+        // from starting. Restore the known-good Cloudflare endpoint and continue.
+        console.error("[StreamJet startup] Selected Wisp could not be configured; restoring Cloudflare Wisp:", error);
         localStorage.setItem("proxServer", DEFAULT_WISP);
         localStorage.removeItem("wispManualSelection");
         wispUrl = DEFAULT_WISP;
@@ -2004,32 +1383,7 @@ function renderServerList() {
         checkServerHealth(server.url, item);
     });
 
-    // Autoswitch toggle (static markup only)
-    const isAutoswitch = localStorage.getItem('wispAutoswitch') !== 'false';
-    const toggleContainer = document.createElement('div');
-    toggleContainer.className = 'wisp-option';
-    toggleContainer.style.cssText = 'margin-top: 10px; cursor: default;';
-    toggleContainer.innerHTML = `
-        <div class="wisp-option-header" style="justify-content: space-between;">
-            <div class="wisp-option-name"><i class="fa-solid fa-rotate" style="margin-right:8px"></i> Auto-switch Anura to Render Wisp</div>
-            <div class="toggle-switch ${isAutoswitch ? 'active' : ''}" id="autoswitch-toggle">
-                <div class="toggle-knob"></div>
-            </div>
-        </div>
-    `;
 
-    toggleContainer.onclick = () => {
-        const newState = !isAutoswitch;
-        localStorage.setItem('wispAutoswitch', newState);
-        if (newState) localStorage.removeItem('wispManualSelection');
-        document.getElementById('autoswitch-toggle').classList.toggle('active', newState);
-
-        navigator.serviceWorker.controller?.postMessage({ type: 'config', autoswitch: newState });
-        notify('success', 'Settings Saved', `Anura → Render Wisp automatic switching ${newState ? 'Enabled' : 'Disabled'}`);
-        location.reload();
-    };
-
-    list.appendChild(toggleContainer);
 }
 
 async function saveCustomWisp() {
@@ -2335,13 +1689,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     const initiallySelectedWisp = getSavedWispUrl();
     showWispConnectionNotice("connecting", initiallySelectedWisp);
 
-    // Wake Render and check Anura without waiting for the long backup wake-up.
-    startRenderWakeup();
-
     try {
-        await initializeWithBestServer();
-        startAnuraHealthMonitor();
-
         if (!("serviceWorker" in navigator)) {
             throw new Error("This browser does not support service workers, which are required for proxied pages.");
         }
@@ -2369,7 +1717,6 @@ document.addEventListener('DOMContentLoaded', async function () {
         // The controller and its initial Wisp handshake must finish before
         // the first frame is allowed to navigate.
         await getSharedScramjet(controllingWorker);
-        initialWispHandshakeSucceeded = true;
         const proxyWarning = document.getElementById("proxy-unavailable-warning");
         if (proxyWarning) {
             proxyWarning.hidden = true;
