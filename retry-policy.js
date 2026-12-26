@@ -5,6 +5,25 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
+  const CURL35_NAVIGATION_RETRY_DELAY_MS = 300;
+
+  function findCurlError(error, code, seen = new Set(), depth = 0) {
+    if (depth > 5 || error == null || seen.has(error)) return false;
+    seen.add(error);
+    if (typeof error === "string") {
+      const patterns = {
+        35: /error\\s+code\\s*[:=]?\\s*35\\b|SSL connect error/i,
+        55: /error\\s+code\\s*[:=]?\\s*55\\b|failed sending data to the peer/i,
+        56: /error\\s+code\\s*[:=]?\\s*56\\b|failure with receiving network data/i
+      };
+      return patterns[code]?.test(error) || false;
+    }
+    if (typeof error !== "object") return false;
+    if (Number(error.code ?? error.errno) === Number(code)) return true;
+    return findCurlError(error.message || error.reason || "", code, seen, depth + 1) ||
+      findCurlError(error.cause, code, seen, depth + 1);
+  }
+
   const RETRY_DELAY_RANGES = Object.freeze({
     1: Object.freeze([150, 450]),
     2: Object.freeze([450, 950])
@@ -72,6 +91,10 @@
 
   return {
     getJitteredRetryDelayMs,
-    createRetrySemaphore
+    createRetrySemaphore,
+    isCurlError: findCurlError,
+    isCurl35Error: error => findCurlError(error, 35),
+    isCurl55Or56Error: error => findCurlError(error, 55) || findCurlError(error, 56),
+    CURL35_NAVIGATION_RETRY_DELAY_MS
   };
 });

@@ -68,3 +68,13 @@ test("retry semaphore rejects invalid concurrency limits", () => {
     assert.throws(() => createRetrySemaphore(0), TypeError);
     assert.throws(() => createRetrySemaphore(1.5), TypeError);
 });
+
+
+test("Curl 35, 55, and 56 helpers classify transport errors", () => {
+  const policy = require("../retry-policy.js");
+  assert.equal(policy.isCurl35Error("Request failed with error code 35: SSL connect error"), true);
+  assert.equal(policy.isCurlError({ code: 55 }, 55), true);
+  assert.equal(policy.isCurlError(new Error("Failure with receiving network data"), 56), true);
+  assert.equal(policy.isCurl55Or56Error("Failed sending data to the peer"), true);
+  assert.equal(policy.CURL35_NAVIGATION_RETRY_DELAY_MS, 300);
+});

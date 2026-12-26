@@ -1,7 +1,7 @@
 const ENABLE_ADBLOCK = true;
 
 // Bound retry bursts separately from ordinary first-attempt fetch concurrency.
-importScripts("./retry-policy.js?v=20261222-retry-gate01");
+importScripts("./retry-policy.js?v=20261225-wisp-retry-presets01");
 const scramjetRetrySemaphore = self.StreamJetRetryPolicy.createRetrySemaphore(6);
 
 // Scramjet 2.x service worker, matching the official MercuryWorkshop demo.
@@ -441,10 +441,14 @@ function isTargetConnectionFailure(value) {
   return /error code\s*[:=]?\s*35\b|ssl connect error|could not resolve host|name or service not known|getaddrinfo|dns resolution|failed to resolve/i.test(String(value?.message || value || ""));
 }
 
-const RETRYABLE_CURL_ERROR_CODES = new Set([28, 52, 56]);
+function isCurl35Error(value) {
+  return self.StreamJetRetryPolicy?.isCurl35Error(value) === true;
+}
+
+const RETRYABLE_CURL_ERROR_CODES = new Set([28, 52, 55, 56]);
 const RETRYABLE_WISP_CLOSE_CODES = new Set([73, 1006, 1012, 1013]);
 const RETRYABLE_SCRAMJET_ERROR_PATTERN =
-  /error\s+code\s*[:=]?\s*(?:28|52|56)\b|timed\s+out|empty\s+reply|connection\s+reset|too many subrequests|connection.?throttled|session.?rotat|service restart|wisp.*closed|close.*(?:1012|0x49|73)|0x49/i;
+  /error\s+code\s*[:=]?\s*(?:28|52|55|56)\b|timed\s+out|empty\s+reply|connection\s+reset|too many subrequests|connection.?throttled|session.?rotat|service restart|wisp.*closed|close.*(?:1012|0x49|73)|0x49/i;
 
 function isRetryableScramjetError(error, seen = new Set()) {
   if (!error || (typeof error !== "object" && typeof error !== "string")) {
@@ -479,53 +483,76 @@ function isRetryableScramjetError(error, seen = new Set()) {
 async function routeWithScramjetRetry(event) {
   const request = event.request;
   const method = request.method.toUpperCase();
-  const canRetry =
-    (method === "GET" || method === "HEAD") && !request.body;
+  const canRetry = (method === "GET" || method === "HEAD") && !request.body;
+  const isTopLevelNavigation = request.mode === "navigate" || request.destination === "document";
   const retryTarget = extractScramjetDestination(request.url)?.href || request.url;
   let retries = 0;
+  let curl35Retries = 0;
   let releaseRetrySlot = null;
 
   try {
     while (true) {
+      let quickCurl35Retry = false;
+      let hasTransientResponseError = false;
+      let diagnosticResponseText = "";
+
       try {
         const response = await self.$scramjetController.route(event);
-        let hasTransientResponseError = false;
-        let diagnosticResponseText = "";
         if (canRetry && response.status === 500) {
           try {
             diagnosticResponseText = await response.clone().text();
-            if (isTargetConnectionFailure(diagnosticResponseText)) throw new Error(diagnosticResponseText);
-            hasTransientResponseError = isRetryableScramjetError(diagnosticResponseText);
+            if (isTargetConnectionFailure(diagnosticResponseText)) {
+              if (isTopLevelNavigation && curl35Retries < 1 && isCurl35Error(diagnosticResponseText)) {
+                quickCurl35Retry = true;
+              } else {
+                throw new Error(diagnosticResponseText);
+              }
+            } else {
+              hasTransientResponseError = isRetryableScramjetError(diagnosticResponseText);
+            }
           } catch (error) {
-            if (isTargetConnectionFailure(error)) throw error;
+            if (isTargetConnectionFailure(error)) {
+              if (isTopLevelNavigation && curl35Retries < 1 && isCurl35Error(error)) {
+                quickCurl35Retry = true;
+              } else {
+                throw error;
+              }
+            }
           }
         }
 
-        // A retry permit covers the backoff and the retry attempt itself.
         if (releaseRetrySlot) {
           releaseRetrySlot();
           releaseRetrySlot = null;
         }
-
-        if (!hasTransientResponseError) return response;
-        if (retries >= 2) throw new Error(diagnosticResponseText || "Wisp relay request failed after retries.");
+        if (!quickCurl35Retry && !hasTransientResponseError) return response;
+        if (retries >= 2) {
+          throw new Error(diagnosticResponseText || "Wisp relay request failed after retries.");
+        }
       } catch (error) {
         if (releaseRetrySlot) {
           releaseRetrySlot();
           releaseRetrySlot = null;
         }
-        if (!canRetry || !isRetryableScramjetError(error) || retries >= 2) {
+        quickCurl35Retry = isTopLevelNavigation && curl35Retries < 1 && isCurl35Error(error);
+        if (!quickCurl35Retry &&
+            (!canRetry || !isRetryableScramjetError(error) || retries >= 2)) {
           throw error;
         }
       }
 
-      retries += 1;
+      retries++;
+      if (quickCurl35Retry) curl35Retries++;
       console.warn(
-        `[StreamJet retry] Transient navigation failure for ${retryTarget}; retrying request ${retries}/2.`
+        "[StreamJet retry] " +
+        (quickCurl35Retry ? "Retrying one Curl 35 navigation error" : "Retrying transient transport failure") +
+        " for " + retryTarget + " (" + retries + "/2)."
       );
 
       releaseRetrySlot = await scramjetRetrySemaphore.acquire();
-      const delayMs = self.StreamJetRetryPolicy.getJitteredRetryDelayMs(retries);
+      const delayMs = quickCurl35Retry
+        ? self.StreamJetRetryPolicy.CURL35_NAVIGATION_RETRY_DELAY_MS
+        : self.StreamJetRetryPolicy.getJitteredRetryDelayMs(Math.min(retries, 2));
       await new Promise(resolve => setTimeout(resolve, delayMs));
     }
   } finally {

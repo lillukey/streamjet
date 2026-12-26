@@ -8,9 +8,15 @@ const vm = require("node:vm");
 
 function loadServiceWorker() {
   const listeners = new Map();
+  const contextDelays = [];
   const self = {
     registration: { scope: "https://streamjet.example/" },
-    StreamJetRetryPolicy: { createRetrySemaphore: () => ({ acquire: async () => () => {} }) },
+    StreamJetRetryPolicy: {
+      createRetrySemaphore: () => ({ acquire: async () => () => {} }),
+      getJitteredRetryDelayMs: () => 400,
+      isCurl35Error: value => /error code\\s*35|SSL connect error/i.test(String(value?.message || value || "")),
+      CURL35_NAVIGATION_RETRY_DELAY_MS: 300
+    },
     addEventListener(type, listener) { listeners.set(type, listener); },
     clients: { claim: async () => {}, get: async () => null }
   };
@@ -24,13 +30,17 @@ function loadServiceWorker() {
     ReadableStream,
     TextEncoder,
     TextDecoder,
-    setTimeout,
+    setTimeout: (callback, delay) => {
+      contextDelays.push(delay);
+      return setTimeout(callback, 0);
+    },
     clearTimeout,
     console: { warn() {}, error() {}, info() {} }
   };
   const source = fs.readFileSync(path.join(__dirname, "..", "sw.js"), "utf8");
   vm.runInNewContext(source, context, { filename: "sw.js" });
   context.__listeners = listeners;
+  context.__delays = contextDelays;
   return context;
 }
 
@@ -169,4 +179,42 @@ test("unrouted /scramjet/ document DNS failures do not fall through to a static-
   const html = await response.text();
   assert.match(html, /HTTP 404/);
   assert.match(html, /wiwieoisdflasdkfals\.com/);
+});
+
+
+test("Curl 55 and 56 are retryable session interruptions; Curl 35 remains separately classified", () => {
+  const context = loadServiceWorker();
+  assert.equal(context.isRetryableScramjetError("Request failed with error code 55: Failed sending data to the peer"), true);
+  assert.equal(context.isRetryableScramjetError("Request failed with error code 56: Failure with receiving network data"), true);
+  assert.equal(context.isRetryableScramjetError("Request failed with error code 35: SSL connect error"), false);
+  assert.equal(context.isCurl35Error("Request failed with error code 35: SSL connect error"), true);
+});
+
+test("Curl 35 navigation failure receives exactly one 300ms retry", async () => {
+  const context = loadServiceWorker();
+  const calls = [];
+  context.self.$scramjetController = {
+    async route() {
+      calls.push(calls.length + 1);
+      if (calls.length === 1) {
+        return new Response("Internal Service Worker Error: Request failed with error code 35: SSL connect error", {
+          status: 500,
+          headers: { "Content-Type": "text/plain" }
+        });
+      }
+      return new Response("ok", { status: 200 });
+    }
+  };
+  const response = await context.routeWithScramjetRetry({
+    request: {
+      url: "https://streamjet.example/scramjet/frame/https%3A%2F%2Fexample.com%2F",
+      method: "GET",
+      body: null,
+      mode: "navigate",
+      destination: "document"
+    }
+  });
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(context.__delays, [300]);
 });
