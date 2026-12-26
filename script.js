@@ -23,7 +23,7 @@ const LIBCURL_MODULE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/libcur
 const SCRAMJET_CORE_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.js";
 const SCRAMJET_WASM_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/scramjet.wasm";
 const SCRAMJET_INJECT_URL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist/controller.inject.js";
-const SERVICE_WORKER_SCRIPT = "sw.js?v=20261225-wisp-session-recovery01";
+const SERVICE_WORKER_SCRIPT = "sw.js?v=20261225-wisp-session-recovery02";
 
 // Migrate previous built-in relay selections to the single Cloudflare default.
 // Custom endpoints remain available only when the user explicitly selected them.
@@ -234,6 +234,7 @@ function pingWispServer(url, timeout = 2000) {
 // =====================================================
 let sharedScramjet = null;   // Scramjet 2.x Controller shared by browser tabs
 let sharedScramjetReady = false;
+let initialWispHandshakeSucceeded = false;
 let LibcurlClient = null;
 let swRegistration = null;
 
@@ -246,8 +247,7 @@ let nextTabId = 1;
 // =====================================================
 async function loadTransportModule() {
     if (LibcurlClient) return LibcurlClient;
-    // The query string creates a separate ESM module instance. The transport
-    // bundle embeds libcurl.js, so the fallback gets an independent Wisp setting.
+    // Keep a stable module instance for the one selected Wisp endpoint.
     const module = await import(`${LIBCURL_MODULE_URL}?runtime=primary`);
     LibcurlClient = module.default;
     if (typeof LibcurlClient !== "function") {
@@ -1463,8 +1463,8 @@ function setWisp(url) {
 
     const oldUrl = localStorage.getItem('proxServer');
     localStorage.setItem('proxServer', url);
-    // Remember that this choice was made explicitly; startup health checks
-    // must not silently replace it with Anura or another server.
+    // Remember that this choice was made explicitly; startup must not silently
+    // replace a user-selected custom endpoint with the Cloudflare default.
     localStorage.setItem('wispManualSelection', 'true');
 
     // The reload re-runs setupTransport() with the new URL
@@ -1717,6 +1717,7 @@ document.addEventListener('DOMContentLoaded', async function () {
         // The controller and its initial Wisp handshake must finish before
         // the first frame is allowed to navigate.
         await getSharedScramjet(controllingWorker);
+        initialWispHandshakeSucceeded = true;
         const proxyWarning = document.getElementById("proxy-unavailable-warning");
         if (proxyWarning) {
             proxyWarning.hidden = true;
