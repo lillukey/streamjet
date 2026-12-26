@@ -9,13 +9,19 @@
 })(typeof globalThis !== "undefined" ? globalThis : this, function (routingPolicy) {
   "use strict";
 
-  const DEFAULT_FAILURE_THRESHOLD = 2;
-  const DEFAULT_FAILURE_WINDOW_MS = 60_000;
-  const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
-
   function isSessionRotationError(error, seen = new Set(), depth = 0) {
-    if (depth > 5 || !error || typeof error !== "object" || seen.has(error)) return false;
+    if (depth > 5 || error == null || seen.has(error)) return false;
     seen.add(error);
+    if (typeof error === "string") {
+      return /error\s+code\s*[:=]?\s*(?:55|56)\b|failed sending data to the peer|failure with receiving network data/i.test(error);
+    }
+    if (typeof error !== "object") return false;
+    const code = Number(error.code ?? error.errno);
+    const message = String(error.message || error.reason || "");
+    if (code === 55 || code === 56 ||
+        /error\s+code\s*[:=]?\s*(?:55|56)\b|failed sending data to the peer|failure with receiving network data/i.test(message)) {
+      return true;
+    }
     return error.wispSessionFailure === true ||
       error.scope === "wisp-session" ||
       error.name === "WispSessionError" ||
@@ -52,21 +58,17 @@
       this.lastRotationError = null;
       this.clientStates = new WeakMap();
       this.clientStates.set(client, { client, activeRequests: 0, retired: false, disposed: false });
-
       this.failureThreshold = Math.max(2, Number(
-        options.failureThreshold ??
-        routingPolicy?.RECOVERY_FAILURE_THRESHOLD ??
-        DEFAULT_FAILURE_THRESHOLD
+        options.failureThreshold ?? routingPolicy?.RECOVERY_FAILURE_THRESHOLD ?? 2
       ));
       this.failureWindowMs = Math.max(1_000, Number(
-        options.failureWindowMs ??
-        routingPolicy?.RECOVERY_FAILURE_WINDOW_MS ??
-        DEFAULT_FAILURE_WINDOW_MS
+        options.failureWindowMs ?? routingPolicy?.RECOVERY_FAILURE_WINDOW_MS ?? 60_000
       ));
       this.requestTimeoutMs = Math.max(0, Number(
-        options.requestTimeoutMs ??
-        routingPolicy?.REQUEST_TIMEOUT_MS ??
-        DEFAULT_REQUEST_TIMEOUT_MS
+        options.requestTimeoutMs ?? routingPolicy?.REQUEST_TIMEOUT_MS ?? 15_000
+      ));
+      this.maxSessionRetries = Math.max(0, Number(
+        options.maxSessionRetries ?? routingPolicy?.MAX_SESSION_RETRIES ?? 2
       ));
       this.failedHostnames = new Set();
       this.failureWindowStartedAt = 0;
@@ -111,7 +113,6 @@
     }
 
     recordTransportSuccess(_hostname, sourceClient) {
-      // Outcomes from a retired client must never alter the new session's health.
       if (this.client !== sourceClient) return;
       this.resetFailureStreak();
     }
@@ -121,24 +122,18 @@
       if (!isSessionRotationError(error) &&
           !(routingPolicy?.shouldCountTransportFailure
             ? routingPolicy.shouldCountTransportFailure(error)
-            : Boolean(error))) {
-        // A single destination TLS/Curl-35 error or a caller cancellation is
-        // host-specific noise, not evidence that the multiplexed Wisp session is wedged.
-        return false;
-      }
+            : Boolean(error))) return false;
 
       const now = Date.now();
-      if (!this.failureWindowStartedAt ||
-          now - this.failureWindowStartedAt > this.failureWindowMs) {
+      if (!this.failureWindowStartedAt || now - this.failureWindowStartedAt > this.failureWindowMs) {
         this.resetFailureStreak();
         this.failureWindowStartedAt = now;
       }
 
       if (hostname) this.failedHostnames.add(hostname);
-      const explicitlySessionScoped = isSessionRotationError(error);
+      const explicitSessionError = isSessionRotationError(error);
       const thresholdReached = this.failedHostnames.size >= this.failureThreshold;
-
-      if (!explicitlySessionScoped && !thresholdReached) {
+      if (!explicitSessionError && !thresholdReached) {
         console.warn("[StreamJet transport] Destination failure recorded; shared session retained:", {
           hostname,
           distinctFailedHosts: this.failedHostnames.size,
@@ -149,73 +144,141 @@
       }
 
       const failedHosts = [...this.failedHostnames];
-      const reason = explicitlySessionScoped
-        ? error
-        : new Error(
-          "Wisp transport recovery threshold reached after failures across " +
-          failedHosts.join(", ") + ". Last error: " + String(error?.message || error)
-        );
+      const reason = explicitSessionError ? error : new Error(
+        "Wisp recovery threshold reached across " + failedHosts.join(", ") +
+        ". Last error: " + String(error?.message || error)
+      );
       if (reason !== error) reason.cause = error;
 
       try {
         await this.rotateSession(reason, sourceClient);
         return true;
       } catch (rotationError) {
-        console.warn("[StreamJet transport] Session recovery attempt failed; next request will retry:", rotationError);
+        console.warn("[StreamJet transport] Session recovery attempt failed:", rotationError);
         return false;
       }
     }
 
-    trackResponseBody(body, release, hostname, sourceClient) {
+    getResponseHeader(headers, name) {
+      const target = String(name).toLowerCase();
+      if (headers && typeof headers.get === "function") return String(headers.get(target) || "");
+      if (Array.isArray(headers)) {
+        const item = headers.find(entry =>
+          Array.isArray(entry) && String(entry[0] || "").toLowerCase() === target
+        );
+        return item ? String(item[1] ?? "") : "";
+      }
+      if (headers && typeof headers === "object") {
+        const item = Object.entries(headers).find(([key]) => String(key).toLowerCase() === target);
+        return item ? String(item[1] ?? "") : "";
+      }
+      return "";
+    }
+
+    async retryStreamOnNewSession(requestInfo) {
+      const {
+        remote, method, body, headers, signal, hostname, sourceClient,
+        responseStatus, responseHeaders, failedReader, release
+      } = requestInfo;
+      if (signal?.aborted) throw signal.reason || new DOMException("Aborted", "AbortError");
+
+      if (this.rotationPromise) await this.rotationPromise;
+      if (this.client === sourceClient) {
+        await this.rotateSession(new Error("Wisp response stream was interrupted."), sourceClient);
+      }
+      if (this.client === sourceClient) throw new Error("Wisp session did not change after stream interruption.");
+
+      try { await failedReader.cancel(); } catch {}
+      try { failedReader.releaseLock(); } catch {}
+      release();
+
+      const response = await this.requestOnce(remote, method, body, headers, signal, false);
+      const compatible = response?.body && typeof response.body.getReader === "function" &&
+        response.status === responseStatus &&
+        this.getResponseHeader(response.headers, "content-type") === this.getResponseHeader(responseHeaders, "content-type") &&
+        this.getResponseHeader(response.headers, "content-encoding") === this.getResponseHeader(responseHeaders, "content-encoding");
+      if (!compatible) {
+        try { await response?.body?.cancel?.(); } catch {}
+        throw new Error("Replacement Wisp session returned an incompatible response stream.");
+      }
+      console.info("[StreamJet transport] Retried interrupted response on Wisp generation:", this.generation, hostname);
+      return response.body.getReader();
+    }
+
+    trackResponseBody(body, release, hostname, sourceClient, requestInfo, status, headers, allowRetry = true) {
       if (!body || typeof body.getReader !== "function" || typeof ReadableStream !== "function") {
         release();
         return body;
       }
       let reader;
       try { reader = body.getReader(); }
-      catch {
-        release();
-        return body;
-      }
+      catch { release(); return body; }
 
-      let finished = false;
-      const finish = () => {
-        if (finished) return;
-        finished = true;
-        try { reader.releaseLock(); } catch {}
+      const manager = this;
+      let deliveredBytes = 0;
+      let retryUsed = false;
+      let originalReleased = false;
+      let streamFinished = false;
+      let activeClient = sourceClient;
+      const releaseOriginal = () => {
+        if (originalReleased) return;
+        originalReleased = true;
         release();
       };
-
-      const thisOwner = this;
-      try {
-        return new ReadableStream({
-          async pull(controller) {
-            try {
-              const result = await reader.read();
-              if (result.done) {
-                thisOwner.recordTransportSuccess(hostname, sourceClient);
-                controller.close();
-                finish();
-              } else {
-                controller.enqueue(result.value);
-              }
-            } catch (error) {
-              await thisOwner.recordTransportFailure(hostname, error, sourceClient);
-              controller.error(error);
-              finish();
-            }
-          },
-          async cancel(reason) {
-            try { await reader.cancel(reason); }
-            finally { finish(); }
-          }
-        });
-      } catch {
+      const finish = () => {
+        if (streamFinished) return;
+        streamFinished = true;
         try { reader.releaseLock(); } catch {}
-        release();
-        return body;
-      }
-      // Preserve the manager instance inside the underlying ReadableStream callbacks.
+        releaseOriginal();
+      };
+
+      return new ReadableStream({
+        async pull(controller) {
+          try {
+            let result;
+            try {
+              result = await reader.read();
+            } catch (error) {
+              if (retryUsed) throw error;
+              await manager.recordTransportFailure(hostname, error, activeClient);
+
+              const canReplay = allowRetry && requestInfo?.replayable &&
+                deliveredBytes === 0 && isSessionRotationError(error) &&
+                !requestInfo?.signal?.aborted;
+              if (!canReplay) throw error;
+
+              retryUsed = true;
+              reader = await manager.retryStreamOnNewSession({
+                ...requestInfo,
+                hostname,
+                sourceClient: activeClient,
+                responseStatus: status,
+                responseHeaders: headers,
+                failedReader: reader,
+                release: releaseOriginal
+              });
+              activeClient = manager.client;
+              result = await reader.read();
+            }
+
+            if (result.done) {
+              manager.recordTransportSuccess(hostname, activeClient);
+              controller.close();
+              finish();
+              return;
+            }
+            deliveredBytes += result.value?.byteLength || 0;
+            controller.enqueue(result.value);
+          } catch (error) {
+            controller.error(error);
+            finish();
+          }
+        },
+        async cancel(reason) {
+          try { await reader.cancel(reason); } catch {}
+          finish();
+        }
+      });
     }
 
     get ready() {
@@ -236,9 +299,7 @@
         .then(() => {
           if (this.client === initializingClient) this.initialized = true;
         })
-        .finally(() => {
-          this.initPromise = null;
-        });
+        .finally(() => { this.initPromise = null; });
       return this.initPromise;
     }
 
@@ -261,15 +322,13 @@
         this.resetFailureStreak();
         this.generation++;
         this.retireClient(previousClient);
-        console.warn("[StreamJet transport] Recreated Wisp session on the primary endpoint:", {
+        console.warn("[StreamJet transport] Recreated Wisp session:", {
           wisp: this.wispUrl,
           generation: this.generation,
           reason: String(reason?.message || reason || "transport recovery")
         });
         return replacement;
-      }).finally(() => {
-        this.rotationPromise = null;
-      });
+      }).finally(() => { this.rotationPromise = null; });
 
       try {
         return await this.rotationPromise;
@@ -283,16 +342,14 @@
       }
     }
 
-    // Compatibility alias retained for any older in-repo callers.
     rotate(reason, failedClient = this.client) {
       return this.rotateSession(reason, failedClient);
     }
 
-    async request(remote, method, body, headers, signal) {
+    async requestOnce(remote, method, body, headers, signal, allowStreamRetry = true) {
       if (signal?.aborted) {
-        throw signal.reason instanceof Error
-          ? signal.reason
-          : new DOMException("The operation was aborted.", "AbortError");
+        throw signal.reason instanceof Error ? signal.reason :
+          new DOMException("The operation was aborted.", "AbortError");
       }
       await this.init();
 
@@ -308,30 +365,26 @@
       };
 
       const controller = new AbortController();
-      const abortFromCaller = () => {
-        const reason = signal?.reason instanceof Error
-          ? signal.reason
-          : new DOMException("The operation was aborted.", "AbortError");
-        controller.abort(reason);
-      };
-      signal?.addEventListener("abort", abortFromCaller, { once: true });
-      if (signal?.aborted) abortFromCaller();
-
-      let timeoutError = null;
-      let requestTimer = null;
-      let abortReject;
-      const callerAbort = new Promise((_, reject) => { abortReject = reject; });
-      const onCallerAbort = () => abortReject(
-        signal?.reason instanceof Error
-          ? signal.reason
-          : new DOMException("The operation was aborted.", "AbortError")
+      const onCallerAbort = () => controller.abort(
+        signal?.reason instanceof Error ? signal.reason :
+          new DOMException("The operation was aborted.", "AbortError")
       );
       signal?.addEventListener("abort", onCallerAbort, { once: true });
 
+      let timeoutError = null;
+      let requestTimer = null;
+      let onSignalAbort = null;
       const operation = Promise.resolve().then(() =>
         currentClient.request(remote, method, body, headers, controller.signal)
       );
-      const racers = [operation, callerAbort];
+      const racers = [operation];
+      if (signal) {
+        racers.push(new Promise((_, reject) => {
+          onSignalAbort = () => reject(signal.reason || new DOMException("Aborted", "AbortError"));
+          if (signal.aborted) onSignalAbort();
+          else signal.addEventListener("abort", onSignalAbort, { once: true });
+        }));
+      }
       if (this.requestTimeoutMs > 0) {
         racers.push(new Promise((_, reject) => {
           requestTimer = setTimeout(() => {
@@ -348,10 +401,16 @@
       try {
         const response = await Promise.race(racers);
         this.recordTransportSuccess(hostname, currentClient);
+        const verb = String(method || "GET").toUpperCase();
+        const replayable = (verb === "GET" || verb === "HEAD") && body == null;
         if (response && response.body && typeof response.body.getReader === "function") {
           return {
             ...response,
-            body: this.trackResponseBody(response.body, release, hostname, currentClient)
+            body: this.trackResponseBody(
+              response.body, release, hostname, currentClient,
+              { remote, method, body, headers, signal, replayable },
+              response.status, response.headers, allowStreamRetry
+            )
           };
         }
         release();
@@ -359,14 +418,45 @@
       } catch (error) {
         controller.abort(timeoutError || error);
         release();
-        if (!signal?.aborted) {
-          await this.recordTransportFailure(hostname, timeoutError || error, currentClient);
-        }
+        if (!signal?.aborted) await this.recordTransportFailure(hostname, timeoutError || error, currentClient);
         throw timeoutError || error;
       } finally {
         clearTimeout(requestTimer);
-        signal?.removeEventListener("abort", abortFromCaller);
         signal?.removeEventListener("abort", onCallerAbort);
+        if (onSignalAbort) signal?.removeEventListener("abort", onSignalAbort);
+      }
+    }
+
+    async request(remote, method, body, headers, signal) {
+      const verb = String(method || "GET").toUpperCase();
+      const replayable = (verb === "GET" || verb === "HEAD") && body == null;
+      const maxRetries = replayable ? this.maxSessionRetries : 0;
+      let retries = 0;
+
+      while (true) {
+        const attemptClient = this.client;
+        try {
+          return await this.requestOnce(remote, method, body, headers, signal, true);
+        } catch (error) {
+          if (signal?.aborted || !isSessionRotationError(error) || retries >= maxRetries) throw error;
+          if (this.rotationPromise) {
+            try { await this.rotationPromise; }
+            catch { throw error; }
+          }
+          if (this.client === attemptClient) {
+            try { await this.rotateSession(error, attemptClient); }
+            catch { throw error; }
+          }
+          if (this.client === attemptClient) throw error;
+
+          retries++;
+          console.warn("[StreamJet transport] Retrying interrupted request on replacement Wisp generation:", {
+            hostname: normalizeHostname(remote),
+            generation: this.generation,
+            retry: retries,
+            maxRetries
+          });
+        }
       }
     }
 
@@ -391,9 +481,7 @@
       let pair;
       try {
         pair = currentClient.connect(
-          url,
-          protocols,
-          requestHeaders,
+          url, protocols, requestHeaders,
           (protocol, extensions) => { if (!terminal) onopen(protocol, extensions); },
           data => { if (!terminal) onmessage(data); },
           (code, reason) => {
@@ -405,8 +493,8 @@
           error => {
             if (terminal) return;
             terminal = true;
-            release();
             onerror(error);
+            release();
           }
         );
       } catch (error) {
